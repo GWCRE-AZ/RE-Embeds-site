@@ -1590,8 +1590,8 @@ app.get('/admin', (c) => {
             try {
                 let response;
                 if (tabId) {
-                    // Update existing tab
-                    response = await axios.put(\`/api/admin/tabs/\${tabId}\`, tabData);
+                    // Update existing tab (Fix Bug #39: Use concatenation instead of template literal)
+                    response = await axios.put('/api/admin/tabs/' + tabId, tabData);
                 } else {
                     // Create new tab
                     response = await axios.post('/api/admin/tabs', tabData);
@@ -1619,7 +1619,8 @@ app.get('/admin', (c) => {
             }
 
             try {
-                const response = await axios.delete(\`/api/admin/tabs/\${tabId}\`);
+                // Fix Bug #39: Use concatenation instead of template literal
+                const response = await axios.delete('/api/admin/tabs/' + tabId);
                 if (response.data && response.data.success) {
                     loadTabs();
                 } else {
