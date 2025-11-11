@@ -85,6 +85,80 @@ function checkDatabase(DB: any): { valid: boolean; error?: string } {
   return { valid: true };
 }
 
+// Generate secure session token
+function generateSessionToken(): string {
+  // Generate random UUID-like token
+  const array = new Uint8Array(16);
+  crypto.getRandomValues(array);
+  return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Validate integer is within safe bounds (Fix Bug #19)
+function isValidInteger(value: number): boolean {
+  return Number.isInteger(value) && value > 0 && value <= 2147483647;
+}
+
+// Clean expired sessions
+async function cleanExpiredSessions(DB: D1Database): Promise<void> {
+  try {
+    await DB.prepare(`
+      DELETE FROM admin_sessions WHERE expires_at < datetime('now')
+    `).run();
+  } catch (error) {
+    console.error('Failed to clean expired sessions:', error);
+  }
+}
+
+// Authentication middleware (Fix Bug #21)
+async function requireAuth(c: any, next: any) {
+  const { DB } = c.env;
+  
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Get token from Authorization header
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return c.json({ success: false, error: 'Unauthorized - No token provided' }, 401);
+  }
+  
+  const token = authHeader.substring(7); // Remove 'Bearer ' prefix
+  
+  if (!token || typeof token !== 'string') {
+    return c.json({ success: false, error: 'Unauthorized - Invalid token format' }, 401);
+  }
+  
+  try {
+    // Verify token exists and is not expired
+    const session = await DB.prepare(`
+      SELECT * FROM admin_sessions 
+      WHERE token = ? AND expires_at > datetime('now')
+    `).bind(token).first();
+    
+    if (!session) {
+      return c.json({ success: false, error: 'Unauthorized - Invalid or expired session' }, 401);
+    }
+    
+    // Update last activity
+    await DB.prepare(`
+      UPDATE admin_sessions 
+      SET last_activity = datetime('now') 
+      WHERE token = ?
+    `).bind(token).run();
+    
+    // Store session info in context for use in route handlers
+    c.set('session', session);
+    
+    await next();
+  } catch (error) {
+    console.error('Auth middleware error:', error);
+    return c.json({ success: false, error: 'Authentication failed' }, 500);
+  }
+}
+
 // ==========================================
 // API Routes
 // ==========================================
@@ -106,7 +180,9 @@ app.get('/api/tabs', async (c) => {
       ORDER BY sort_order ASC, id ASC
     `).all()
     
-    return c.json({ success: true, tabs: result.results || [] })
+    // Fix Bug #16: Add type guard on database result
+    const tabs = (result && Array.isArray(result.results)) ? result.results : [];
+    return c.json({ success: true, tabs })
   } catch (error) {
     console.error('Error fetching tabs:', error)
     return c.json({ success: false, error: 'Failed to fetch tabs' }, 500)
@@ -138,6 +214,9 @@ app.post('/api/admin/login', async (c) => {
   }
   
   try {
+    // Clean expired sessions first
+    await cleanExpiredSessions(DB);
+    
     const result = await DB.prepare(`
       SELECT password_hash FROM admin_credentials WHERE id = 1
     `).first()
@@ -147,7 +226,22 @@ app.post('/api/admin/login', async (c) => {
     }
     
     if (result.password_hash === password) {
-      return c.json({ success: true, message: 'Login successful' })
+      // Fix Bug #21: Generate session token
+      const sessionToken = generateSessionToken();
+      const expiresAt = new Date(Date.now() + 3600000); // 1 hour from now
+      
+      // Store session in database
+      await DB.prepare(`
+        INSERT INTO admin_sessions (token, expires_at) 
+        VALUES (?, datetime(?, 'unixepoch', 'subsec'))
+      `).bind(sessionToken, Math.floor(expiresAt.getTime() / 1000)).run();
+      
+      return c.json({ 
+        success: true, 
+        message: 'Login successful',
+        token: sessionToken,
+        expiresAt: expiresAt.toISOString()
+      })
     } else {
       return c.json({ success: false, message: 'Invalid password' }, 401)
     }
@@ -157,8 +251,30 @@ app.post('/api/admin/login', async (c) => {
   }
 })
 
-// Update admin password
-app.post('/api/admin/change-password', async (c) => {
+// Logout endpoint (Fix Bug #21)
+app.post('/api/admin/logout', requireAuth, async (c) => {
+  const { DB } = c.env;
+  const session = c.get('session');
+  
+  if (!session || !session.token) {
+    return c.json({ success: false, error: 'No active session' }, 400);
+  }
+  
+  try {
+    // Delete session from database
+    await DB.prepare(`
+      DELETE FROM admin_sessions WHERE token = ?
+    `).bind(session.token).run();
+    
+    return c.json({ success: true, message: 'Logged out successfully' });
+  } catch (error) {
+    console.error('Logout error:', error);
+    return c.json({ success: false, error: 'Logout failed' }, 500);
+  }
+});
+
+// Update admin password (Fix Bug #21: Add authentication)
+app.post('/api/admin/change-password', requireAuth, async (c) => {
   const { DB } = c.env
   
   // Check database connection
@@ -219,8 +335,8 @@ app.post('/api/admin/change-password', async (c) => {
   }
 })
 
-// Create new tab (admin endpoint)
-app.post('/api/admin/tabs', async (c) => {
+// Create new tab (admin endpoint) (Fix Bug #21: Add authentication)
+app.post('/api/admin/tabs', requireAuth, async (c) => {
   const { DB } = c.env
   
   // Check database connection
@@ -287,8 +403,8 @@ app.post('/api/admin/tabs', async (c) => {
   }
 })
 
-// Update existing tab (admin endpoint)
-app.put('/api/admin/tabs/:id', async (c) => {
+// Update existing tab (admin endpoint) (Fix Bug #21: Add authentication)
+app.put('/api/admin/tabs/:id', requireAuth, async (c) => {
   const { DB } = c.env
   const id = c.req.param('id')
   
@@ -298,10 +414,10 @@ app.put('/api/admin/tabs/:id', async (c) => {
     return c.json({ success: false, error: dbCheck.error }, 500);
   }
   
-  // Validate ID
+  // Validate ID (Fix Bug #19: Add bounds checking)
   const tabId = safeParseInt(id, -1);
-  if (tabId <= 0) {
-    return c.json({ success: false, error: 'Invalid tab ID' }, 400)
+  if (!isValidInteger(tabId)) {
+    return c.json({ success: false, error: 'Invalid tab ID - must be positive integer within safe bounds' }, 400)
   }
   
   // Parse JSON safely
@@ -363,8 +479,8 @@ app.put('/api/admin/tabs/:id', async (c) => {
   }
 })
 
-// Delete tab (admin endpoint)
-app.delete('/api/admin/tabs/:id', async (c) => {
+// Delete tab (admin endpoint) (Fix Bug #21: Add authentication)
+app.delete('/api/admin/tabs/:id', requireAuth, async (c) => {
   const { DB } = c.env
   const id = c.req.param('id')
   
@@ -374,10 +490,10 @@ app.delete('/api/admin/tabs/:id', async (c) => {
     return c.json({ success: false, error: dbCheck.error }, 500);
   }
   
-  // Validate ID
+  // Validate ID (Fix Bug #19: Add bounds checking)
   const tabId = safeParseInt(id, -1);
-  if (tabId <= 0) {
-    return c.json({ success: false, error: 'Invalid tab ID' }, 400)
+  if (!isValidInteger(tabId)) {
+    return c.json({ success: false, error: 'Invalid tab ID - must be positive integer within safe bounds' }, 400)
   }
   
   try {
@@ -481,7 +597,9 @@ app.get('/', (c) => {
     <script>
         let tabs = [];
         let activeTabId = null;
+        let currentTabId = null;  // Fix Bug #18: Track current tab for race condition prevention
         let isLoadingTab = false;  // Prevent race conditions
+        let retryTimeoutId = null;  // Fix Bug #17: Track retry timeout
 
         // HTML escape function to prevent XSS
         function escapeHtml(unsafe) {
@@ -491,8 +609,13 @@ app.get('/', (c) => {
             return div.innerHTML;
         }
 
-        // Fetch tabs from API with retry logic
+        // Fetch tabs from API with retry logic (Fix Bug #17: Prevent infinite recursion)
         async function loadTabs(retryCount = 0) {
+            // Clear any existing retry timeout
+            if (retryTimeoutId) {
+                clearTimeout(retryTimeoutId);
+                retryTimeoutId = null;
+            }
             try {
                 const response = await axios.get('/api/tabs', {
                     timeout: 10000,  // 10 second timeout
@@ -506,7 +629,18 @@ app.get('/', (c) => {
                 }
                 
                 if (response.data.success) {
-                    tabs = Array.isArray(response.data.tabs) ? response.data.tabs : [];
+                    // Fix Bug #20: Validate API response structure
+                    const rawTabs = response.data.tabs;
+                    if (Array.isArray(rawTabs)) {
+                        tabs = rawTabs.filter(tab => {
+                            return tab 
+                                && typeof tab.id === 'number' 
+                                && typeof tab.title === 'string'
+                                && typeof tab.iframe_url === 'string';
+                        });
+                    } else {
+                        tabs = [];
+                    }
                     
                     if (tabs.length === 0) {
                         // Show "no tabs" message
@@ -521,7 +655,7 @@ app.get('/', (c) => {
                         document.getElementById('tab-content').innerHTML = '';
                     } else {
                         renderTabs();
-                        if (tabs[0] && tabs[0].id) {
+                        if (tabs[0] && typeof tabs[0].id === 'number') {
                             showTab(tabs[0].id);
                         }
                     }
@@ -531,9 +665,10 @@ app.get('/', (c) => {
             } catch (error) {
                 console.error('Error loading tabs:', error);
                 
-                // Retry logic (max 3 attempts)
+                // Fix Bug #17: Retry logic with exponential backoff and timeout tracking
                 if (retryCount < 2) {
-                    setTimeout(() => loadTabs(retryCount + 1), 2000);
+                    const delay = 2000 * Math.pow(2, retryCount); // Exponential backoff: 2s, 4s
+                    retryTimeoutId = setTimeout(() => loadTabs(retryCount + 1), delay);
                     return;
                 }
                 
@@ -570,7 +705,7 @@ app.get('/', (c) => {
             }).filter(Boolean).join('');
         }
 
-        // Show specific tab content with race condition protection
+        // Show specific tab content with race condition protection (Fix Bug #18)
         function showTab(tabId) {
             // Prevent race conditions
             if (isLoadingTab) {
@@ -580,6 +715,7 @@ app.get('/', (c) => {
             
             isLoadingTab = true;
             activeTabId = tabId;
+            currentTabId = tabId;  // Fix Bug #18: Track current tab ID
             
             const tab = tabs.find(t => t && t.id === tabId);
             if (!tab) {
@@ -658,19 +794,31 @@ app.get('/', (c) => {
             } finally {
                 // Re-enable buttons after transition
                 setTimeout(() => {
-                    document.querySelectorAll('.tab-button').forEach(btn => {
-                        btn.disabled = false;
-                    });
+                    // Fix Bug #18: Only release lock if still on this tab
+                    if (currentTabId === tabId) {
+                        document.querySelectorAll('.tab-button').forEach(btn => {
+                            btn.disabled = false;
+                        });
+                    }
                     isLoadingTab = false;
                 }, 300);
             }
         }
 
+        // Fix Bug #18: Ignore stale iframe events
         function handleIframeLoad(tabId) {
+            if (currentTabId !== tabId) {
+                console.log(\`Ignoring stale iframe load for tab \${tabId}\`);
+                return;
+            }
             console.log(\`Iframe \${tabId} loaded successfully\`);
         }
 
         function handleIframeError(tabId) {
+            if (currentTabId !== tabId) {
+                console.log(\`Ignoring stale iframe error for tab \${tabId}\`);
+                return;
+            }
             console.error(\`Iframe \${tabId} failed to load\`);
             const iframe = document.getElementById(\`iframe-\${tabId}\`);
             if (iframe) {
@@ -955,11 +1103,35 @@ app.get('/admin', (c) => {
     <script src="https://cdn.jsdelivr.net/npm/axios@1.6.0/dist/axios.min.js"></script>
     <script>
         let isAuthenticated = false;
+        let sessionToken = null;  // Fix Bug #21: Store session token
         let tabs = [];
 
         // Configure axios defaults
         axios.defaults.headers.common['Content-Type'] = 'application/json';
         axios.defaults.timeout = 30000;  // 30 second timeout
+        
+        // Fix Bug #21: Add axios interceptor to include auth token
+        axios.interceptors.request.use(config => {
+            if (sessionToken && config.url.includes('/api/admin/')) {
+                config.headers.Authorization = 'Bearer ' + sessionToken;
+            }
+            return config;
+        }, error => {
+            return Promise.reject(error);
+        });
+        
+        // Fix Bug #21: Handle 401 responses globally
+        axios.interceptors.response.use(
+            response => response,
+            error => {
+                if (error.response && error.response.status === 401) {
+                    // Session expired or invalid
+                    console.warn('Session expired, logging out...');
+                    logout();
+                }
+                return Promise.reject(error);
+            }
+        );
 
         // HTML escape function to prevent XSS
         function escapeHtml(unsafe) {
@@ -994,7 +1166,16 @@ app.get('/admin', (c) => {
                 );
                 
                 if (response.data && response.data.success) {
+                    // Fix Bug #21: Store session token from response
                     isAuthenticated = true;
+                    sessionToken = response.data.token;
+                    
+                    // Store token in sessionStorage for tab refresh
+                    if (sessionToken) {
+                        sessionStorage.setItem('admin_token', sessionToken);
+                        sessionStorage.setItem('token_expires', response.data.expiresAt || '');
+                    }
+                    
                     document.getElementById('login-screen').classList.add('hidden');
                     document.getElementById('admin-dashboard').classList.remove('hidden');
                     loadTabs();
@@ -1013,8 +1194,27 @@ app.get('/admin', (c) => {
             }
         }
 
-        function logout() {
+        // Fix Bug #21: Logout with session cleanup
+        async function logout() {
+            // Call logout endpoint if we have a token
+            if (sessionToken) {
+                try {
+                    await axios.post('/api/admin/logout');
+                } catch (error) {
+                    console.error('Logout error:', error);
+                    // Continue with logout even if API call fails
+                }
+            }
+            
+            // Clear session
             isAuthenticated = false;
+            sessionToken = null;
+            sessionStorage.removeItem('admin_token');
+            sessionStorage.removeItem('token_expires');
+            
+            // Clear axios header
+            delete axios.defaults.headers.common['Authorization'];
+            
             document.getElementById('login-screen').classList.remove('hidden');
             document.getElementById('admin-dashboard').classList.add('hidden');
             document.getElementById('password-input').value = '';
@@ -1242,16 +1442,39 @@ app.get('/admin', (c) => {
             }
         }
 
-        // Prevent modal close on click inside
-        document.querySelectorAll('.modal > div').forEach(modalContent => {
-            modalContent.addEventListener('click', (e) => {
+        // Fix Bug #22: Use event delegation instead of static listeners
+        document.addEventListener('click', (e) => {
+            const modalContent = e.target.closest('.modal > div');
+            if (modalContent) {
                 e.stopPropagation();
-            });
+            }
         });
 
         // Close modals on background click
         document.getElementById('tab-modal').addEventListener('click', closeTabModal);
         document.getElementById('password-modal').addEventListener('click', closePasswordModal);
+        
+        // Fix Bug #21: Check for existing session on page load
+        (function checkExistingSession() {
+            const storedToken = sessionStorage.getItem('admin_token');
+            const expiresAt = sessionStorage.getItem('token_expires');
+            
+            if (storedToken && expiresAt) {
+                const expiry = new Date(expiresAt);
+                if (expiry > new Date()) {
+                    // Token still valid
+                    sessionToken = storedToken;
+                    isAuthenticated = true;
+                    document.getElementById('login-screen').classList.add('hidden');
+                    document.getElementById('admin-dashboard').classList.remove('hidden');
+                    loadTabs();
+                } else {
+                    // Token expired, clear it
+                    sessionStorage.removeItem('admin_token');
+                    sessionStorage.removeItem('token_expires');
+                }
+            }
+        })();
         
         // Handle page visibility changes
         document.addEventListener('visibilitychange', () => {
