@@ -31,6 +31,7 @@ function escapeHtml(unsafe: string): string {
 
 // Validate URL format
 function isValidUrl(url: string): boolean {
+  if (!url || typeof url !== 'string') return false;
   try {
     const urlObj = new URL(url);
     return urlObj.protocol === 'http:' || urlObj.protocol === 'https:';
@@ -41,13 +42,38 @@ function isValidUrl(url: string): boolean {
 
 // Validate password strength
 function isValidPassword(password: string): { valid: boolean; message: string } {
-  if (!password || password.length < 6) {
+  if (!password || typeof password !== 'string') {
+    return { valid: false, message: 'Password is required' };
+  }
+  if (password.length < 6) {
     return { valid: false, message: 'Password must be at least 6 characters long' };
   }
   if (password.length > 100) {
     return { valid: false, message: 'Password must be less than 100 characters' };
   }
   return { valid: true, message: '' };
+}
+
+// Parse JSON safely with error handling
+async function safeParseJSON(c: any): Promise<{ success: boolean; data?: any; error?: string }> {
+  try {
+    const contentType = c.req.header('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { success: false, error: 'Content-Type must be application/json' };
+    }
+    const data = await c.req.json();
+    return { success: true, data };
+  } catch (error) {
+    return { success: false, error: 'Invalid JSON in request body' };
+  }
+}
+
+// Verify database binding exists
+function checkDatabase(DB: any): { valid: boolean; error?: string } {
+  if (!DB) {
+    return { valid: false, error: 'Database connection not available' };
+  }
+  return { valid: true };
 }
 
 // ==========================================
@@ -57,6 +83,12 @@ function isValidPassword(password: string): { valid: boolean; message: string } 
 // Get all tabs (public endpoint)
 app.get('/api/tabs', async (c) => {
   const { DB } = c.env
+  
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
   
   try {
     const result = await DB.prepare(`
@@ -76,19 +108,36 @@ app.get('/api/tabs', async (c) => {
 app.post('/api/admin/login', async (c) => {
   const { DB } = c.env
   
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Parse JSON safely
+  const parseResult = await safeParseJSON(c);
+  if (!parseResult.success) {
+    return c.json({ success: false, message: parseResult.error }, 400);
+  }
+  
+  const body = parseResult.data;
+  const password = body?.password;
+  
+  // Validate password field
+  if (!password || typeof password !== 'string') {
+    return c.json({ success: false, message: 'Password is required' }, 400);
+  }
+  
   try {
-    const body = await c.req.json()
-    const password = body?.password
-    
-    if (!password) {
-      return c.json({ success: false, message: 'Password is required' }, 400)
-    }
-    
     const result = await DB.prepare(`
       SELECT password_hash FROM admin_credentials WHERE id = 1
     `).first()
     
-    if (result && result.password_hash === password) {
+    if (!result) {
+      return c.json({ success: false, message: 'Admin credentials not found' }, 500);
+    }
+    
+    if (result.password_hash === password) {
       return c.json({ success: true, message: 'Login successful' })
     } else {
       return c.json({ success: false, message: 'Invalid password' }, 401)
@@ -103,27 +152,47 @@ app.post('/api/admin/login', async (c) => {
 app.post('/api/admin/change-password', async (c) => {
   const { DB } = c.env
   
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Parse JSON safely
+  const parseResult = await safeParseJSON(c);
+  if (!parseResult.success) {
+    return c.json({ success: false, message: parseResult.error }, 400);
+  }
+  
+  const body = parseResult.data;
+  const currentPassword = body?.currentPassword;
+  const newPassword = body?.newPassword;
+  
+  // Validate fields are strings
+  if (!currentPassword || typeof currentPassword !== 'string') {
+    return c.json({ success: false, message: 'Current password is required' }, 400);
+  }
+  if (!newPassword || typeof newPassword !== 'string') {
+    return c.json({ success: false, message: 'New password is required' }, 400);
+  }
+  
+  // Validate new password strength
+  const validation = isValidPassword(newPassword)
+  if (!validation.valid) {
+    return c.json({ success: false, message: validation.message }, 400)
+  }
+  
   try {
-    const body = await c.req.json()
-    const currentPassword = body?.currentPassword
-    const newPassword = body?.newPassword
-    
-    if (!currentPassword || !newPassword) {
-      return c.json({ success: false, message: 'Current and new passwords are required' }, 400)
-    }
-    
-    // Validate new password strength
-    const validation = isValidPassword(newPassword)
-    if (!validation.valid) {
-      return c.json({ success: false, message: validation.message }, 400)
-    }
-    
     // Verify current password
     const result = await DB.prepare(`
       SELECT password_hash FROM admin_credentials WHERE id = 1
     `).first()
     
-    if (!result || result.password_hash !== currentPassword) {
+    if (!result) {
+      return c.json({ success: false, message: 'Admin credentials not found' }, 500);
+    }
+    
+    if (result.password_hash !== currentPassword) {
       return c.json({ success: false, message: 'Current password is incorrect' }, 401)
     }
     
@@ -145,30 +214,54 @@ app.post('/api/admin/change-password', async (c) => {
 app.post('/api/admin/tabs', async (c) => {
   const { DB } = c.env
   
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Parse JSON safely
+  const parseResult = await safeParseJSON(c);
+  if (!parseResult.success) {
+    return c.json({ success: false, error: parseResult.error }, 400);
+  }
+  
+  const body = parseResult.data;
+  
+  // Validate and sanitize inputs
+  if (!body || typeof body !== 'object') {
+    return c.json({ success: false, error: 'Invalid request body' }, 400);
+  }
+  
+  const title = (body?.title && typeof body.title === 'string') ? body.title.trim() : '';
+  const iframe_url = (body?.iframe_url && typeof body.iframe_url === 'string') ? body.iframe_url.trim() : '';
+  const description = (body?.description && typeof body.description === 'string') ? body.description.trim() : '';
+  const sort_order = safeParseInt(body?.sort_order, 0);
+  
+  // Validate required fields
+  if (!title) {
+    return c.json({ success: false, error: 'Title is required' }, 400)
+  }
+  if (title.length > 200) {
+    return c.json({ success: false, error: 'Title must be less than 200 characters' }, 400)
+  }
+  
+  if (!iframe_url) {
+    return c.json({ success: false, error: 'Iframe URL is required' }, 400)
+  }
+  if (!isValidUrl(iframe_url)) {
+    return c.json({ success: false, error: 'Invalid URL format' }, 400)
+  }
+  
+  if (description.length > 1000) {
+    return c.json({ success: false, error: 'Description must be less than 1000 characters' }, 400)
+  }
+  
+  if (sort_order < 0 || sort_order > 999999) {
+    return c.json({ success: false, error: 'Sort order must be between 0 and 999999' }, 400)
+  }
+  
   try {
-    const body = await c.req.json()
-    const title = body?.title?.trim()
-    const iframe_url = body?.iframe_url?.trim()
-    const description = body?.description?.trim() || ''
-    const sort_order = parseInt(body?.sort_order) || 0
-    
-    // Validate required fields
-    if (!title) {
-      return c.json({ success: false, error: 'Title is required' }, 400)
-    }
-    if (!iframe_url) {
-      return c.json({ success: false, error: 'Iframe URL is required' }, 400)
-    }
-    if (!isValidUrl(iframe_url)) {
-      return c.json({ success: false, error: 'Invalid URL format' }, 400)
-    }
-    if (title.length > 200) {
-      return c.json({ success: false, error: 'Title must be less than 200 characters' }, 400)
-    }
-    if (description.length > 1000) {
-      return c.json({ success: false, error: 'Description must be less than 1000 characters' }, 400)
-    }
-    
     const result = await DB.prepare(`
       INSERT INTO tabs (title, iframe_url, description, sort_order) 
       VALUES (?, ?, ?, ?)
@@ -190,40 +283,65 @@ app.put('/api/admin/tabs/:id', async (c) => {
   const { DB } = c.env
   const id = c.req.param('id')
   
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Validate ID
+  const tabId = safeParseInt(id, -1);
+  if (tabId <= 0) {
+    return c.json({ success: false, error: 'Invalid tab ID' }, 400)
+  }
+  
+  // Parse JSON safely
+  const parseResult = await safeParseJSON(c);
+  if (!parseResult.success) {
+    return c.json({ success: false, error: parseResult.error }, 400);
+  }
+  
+  const body = parseResult.data;
+  
+  // Validate and sanitize inputs
+  if (!body || typeof body !== 'object') {
+    return c.json({ success: false, error: 'Invalid request body' }, 400);
+  }
+  
+  const title = (body?.title && typeof body.title === 'string') ? body.title.trim() : '';
+  const iframe_url = (body?.iframe_url && typeof body.iframe_url === 'string') ? body.iframe_url.trim() : '';
+  const description = (body?.description && typeof body.description === 'string') ? body.description.trim() : '';
+  const sort_order = safeParseInt(body?.sort_order, 0);
+  
+  // Validate required fields
+  if (!title) {
+    return c.json({ success: false, error: 'Title is required' }, 400)
+  }
+  if (title.length > 200) {
+    return c.json({ success: false, error: 'Title must be less than 200 characters' }, 400)
+  }
+  
+  if (!iframe_url) {
+    return c.json({ success: false, error: 'Iframe URL is required' }, 400)
+  }
+  if (!isValidUrl(iframe_url)) {
+    return c.json({ success: false, error: 'Invalid URL format' }, 400)
+  }
+  
+  if (description.length > 1000) {
+    return c.json({ success: false, error: 'Description must be less than 1000 characters' }, 400)
+  }
+  
+  if (sort_order < 0 || sort_order > 999999) {
+    return c.json({ success: false, error: 'Sort order must be between 0 and 999999' }, 400)
+  }
+  
   try {
-    const body = await c.req.json()
-    const title = body?.title?.trim()
-    const iframe_url = body?.iframe_url?.trim()
-    const description = body?.description?.trim() || ''
-    const sort_order = parseInt(body?.sort_order) || 0
-    
-    // Validate ID
-    if (!id || isNaN(parseInt(id))) {
-      return c.json({ success: false, error: 'Invalid tab ID' }, 400)
-    }
-    
-    // Validate required fields
-    if (!title) {
-      return c.json({ success: false, error: 'Title is required' }, 400)
-    }
-    if (!iframe_url) {
-      return c.json({ success: false, error: 'Iframe URL is required' }, 400)
-    }
-    if (!isValidUrl(iframe_url)) {
-      return c.json({ success: false, error: 'Invalid URL format' }, 400)
-    }
-    if (title.length > 200) {
-      return c.json({ success: false, error: 'Title must be less than 200 characters' }, 400)
-    }
-    if (description.length > 1000) {
-      return c.json({ success: false, error: 'Description must be less than 1000 characters' }, 400)
-    }
-    
     const result = await DB.prepare(`
       UPDATE tabs 
       SET title = ?, iframe_url = ?, description = ?, sort_order = ?, updated_at = CURRENT_TIMESTAMP 
       WHERE id = ?
-    `).bind(title, iframe_url, description, sort_order, id).run()
+    `).bind(title, iframe_url, description, sort_order, tabId).run()
     
     if (result.meta.changes === 0) {
       return c.json({ success: false, error: 'Tab not found' }, 404)
@@ -241,13 +359,20 @@ app.delete('/api/admin/tabs/:id', async (c) => {
   const { DB } = c.env
   const id = c.req.param('id')
   
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Validate ID
+  const tabId = safeParseInt(id, -1);
+  if (tabId <= 0) {
+    return c.json({ success: false, error: 'Invalid tab ID' }, 400)
+  }
+  
   try {
-    // Validate ID
-    if (!id || isNaN(parseInt(id))) {
-      return c.json({ success: false, error: 'Invalid tab ID' }, 400)
-    }
-    
-    const result = await DB.prepare(`DELETE FROM tabs WHERE id = ?`).bind(id).run()
+    const result = await DB.prepare(`DELETE FROM tabs WHERE id = ?`).bind(tabId).run()
     
     if (result.meta.changes === 0) {
       return c.json({ success: false, error: 'Tab not found' }, 404)
@@ -285,6 +410,10 @@ app.get('/', (c) => {
         .tab-button.active {
             background-color: #3b82f6;
             color: white;
+        }
+        .tab-button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
         }
         .iframe-container {
             position: relative;
@@ -343,6 +472,7 @@ app.get('/', (c) => {
     <script>
         let tabs = [];
         let activeTabId = null;
+        let isLoadingTab = false;  // Prevent race conditions
 
         // HTML escape function to prevent XSS
         function escapeHtml(unsafe) {
@@ -352,12 +482,22 @@ app.get('/', (c) => {
             return div.innerHTML;
         }
 
-        // Fetch tabs from API
-        async function loadTabs() {
+        // Fetch tabs from API with retry logic
+        async function loadTabs(retryCount = 0) {
             try {
-                const response = await axios.get('/api/tabs');
+                const response = await axios.get('/api/tabs', {
+                    timeout: 10000,  // 10 second timeout
+                    headers: {
+                        'Accept': 'application/json'
+                    }
+                });
+                
+                if (!response.data || typeof response.data !== 'object') {
+                    throw new Error('Invalid response format');
+                }
+                
                 if (response.data.success) {
-                    tabs = response.data.tabs;
+                    tabs = Array.isArray(response.data.tabs) ? response.data.tabs : [];
                     
                     if (tabs.length === 0) {
                         // Show "no tabs" message
@@ -372,16 +512,27 @@ app.get('/', (c) => {
                         document.getElementById('tab-content').innerHTML = '';
                     } else {
                         renderTabs();
-                        showTab(tabs[0].id);
+                        if (tabs[0] && tabs[0].id) {
+                            showTab(tabs[0].id);
+                        }
                     }
+                } else {
+                    throw new Error(response.data.error || 'Failed to load tabs');
                 }
             } catch (error) {
                 console.error('Error loading tabs:', error);
+                
+                // Retry logic (max 3 attempts)
+                if (retryCount < 2) {
+                    setTimeout(() => loadTabs(retryCount + 1), 2000);
+                    return;
+                }
+                
                 document.getElementById('tabs-navigation').innerHTML = \`
                     <div class="text-center p-4 w-full">
                         <p class="text-red-600">
                             <i class="fas fa-exclamation-circle mr-2"></i>
-                            Error loading tabs. Please refresh the page.
+                            Error loading tabs. <a href="javascript:location.reload()" class="underline">Refresh page</a> to try again.
                         </p>
                     </div>
                 \`;
@@ -391,71 +542,118 @@ app.get('/', (c) => {
         // Render tabs navigation
         function renderTabs() {
             const nav = document.getElementById('tabs-navigation');
-            nav.innerHTML = tabs.map(tab => \`
-                <button 
-                    class="tab-button px-6 py-3 rounded-lg font-medium text-gray-700"
-                    onclick="showTab(\${tab.id})"
-                    data-tab-id="\${tab.id}"
-                >
-                    \${escapeHtml(tab.title)}
-                </button>
-            \`).join('');
+            if (!nav || !Array.isArray(tabs)) return;
+            
+            nav.innerHTML = tabs.map(tab => {
+                // Validate tab data
+                if (!tab || !tab.id || !tab.title) return '';
+                
+                return \`
+                    <button 
+                        class="tab-button px-6 py-3 rounded-lg font-medium text-gray-700"
+                        onclick="showTab(\${tab.id})"
+                        data-tab-id="\${tab.id}"
+                        id="tab-btn-\${tab.id}"
+                    >
+                        \${escapeHtml(tab.title)}
+                    </button>
+                \`;
+            }).filter(Boolean).join('');
         }
 
-        // Show specific tab content
+        // Show specific tab content with race condition protection
         function showTab(tabId) {
-            activeTabId = tabId;
-            const tab = tabs.find(t => t.id === tabId);
-            if (!tab) return;
-
-            // Update active state on buttons
-            document.querySelectorAll('.tab-button').forEach(btn => {
-                if (btn.dataset.tabId == tabId) {
-                    btn.classList.add('active');
-                } else {
-                    btn.classList.remove('active');
-                }
-            });
-
-            // Check if content already exists
-            const contentDiv = document.getElementById('tab-content');
-            let existingContent = document.getElementById(\`tab-content-\${tabId}\`);
+            // Prevent race conditions
+            if (isLoadingTab) {
+                console.log('Tab switch in progress, ignoring...');
+                return;
+            }
             
-            if (!existingContent) {
-                // Create new tab content
-                const tabContent = document.createElement('div');
-                tabContent.id = \`tab-content-\${tabId}\`;
-                tabContent.className = 'tab-content';
-                tabContent.innerHTML = \`
-                    <div class="mb-4">
-                        <h2 class="text-2xl font-bold text-gray-800 mb-2">\${escapeHtml(tab.title)}</h2>
-                        <p class="text-gray-600">\${escapeHtml(tab.description || '')}</p>
-                    </div>
-                    <div class="iframe-container">
-                        <iframe 
-                            src="\${escapeHtml(tab.iframe_url)}" 
-                            id="iframe-\${tabId}"
-                            title="\${escapeHtml(tab.title)}"
-                            onload="handleIframeLoad(\${tabId})"
-                        ></iframe>
-                    </div>
-                \`;
-                contentDiv.appendChild(tabContent);
+            isLoadingTab = true;
+            activeTabId = tabId;
+            
+            const tab = tabs.find(t => t && t.id === tabId);
+            if (!tab) {
+                isLoadingTab = false;
+                return;
             }
 
-            // Show only the active tab content
-            document.querySelectorAll('.tab-content').forEach(content => {
-                if (content.id === \`tab-content-\${tabId}\`) {
-                    content.classList.add('active');
-                } else {
-                    content.classList.remove('active');
+            try {
+                // Update active state on buttons
+                document.querySelectorAll('.tab-button').forEach(btn => {
+                    btn.disabled = true;  // Disable during transition
+                    if (btn.dataset.tabId == tabId) {
+                        btn.classList.add('active');
+                    } else {
+                        btn.classList.remove('active');
+                    }
+                });
+
+                // Check if content already exists
+                const contentDiv = document.getElementById('tab-content');
+                if (!contentDiv) {
+                    isLoadingTab = false;
+                    return;
                 }
-            });
-            
-            // Clear loading spinner if still present
-            const loadingDiv = contentDiv.querySelector('.loading');
-            if (loadingDiv) {
-                loadingDiv.remove();
+                
+                let existingContent = document.getElementById(\`tab-content-\${tabId}\`);
+                
+                if (!existingContent) {
+                    // Create new tab content
+                    const tabContent = document.createElement('div');
+                    tabContent.id = \`tab-content-\${tabId}\`;
+                    tabContent.className = 'tab-content';
+                    
+                    // Validate URL before creating iframe
+                    const iframeUrl = escapeHtml(tab.iframe_url || '');
+                    if (!iframeUrl.startsWith('http://') && !iframeUrl.startsWith('https://')) {
+                        console.error('Invalid iframe URL:', tab.iframe_url);
+                        isLoadingTab = false;
+                        return;
+                    }
+                    
+                    tabContent.innerHTML = \`
+                        <div class="mb-4">
+                            <h2 class="text-2xl font-bold text-gray-800 mb-2">\${escapeHtml(tab.title || '')}</h2>
+                            <p class="text-gray-600">\${escapeHtml(tab.description || '')}</p>
+                        </div>
+                        <div class="iframe-container">
+                            <iframe 
+                                src="\${iframeUrl}" 
+                                id="iframe-\${tabId}"
+                                title="\${escapeHtml(tab.title || '')}"
+                                sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                                loading="lazy"
+                                onload="handleIframeLoad(\${tabId})"
+                                onerror="handleIframeError(\${tabId})"
+                            ></iframe>
+                        </div>
+                    \`;
+                    contentDiv.appendChild(tabContent);
+                }
+
+                // Show only the active tab content
+                document.querySelectorAll('.tab-content').forEach(content => {
+                    if (content.id === \`tab-content-\${tabId}\`) {
+                        content.classList.add('active');
+                    } else {
+                        content.classList.remove('active');
+                    }
+                });
+                
+                // Clear loading spinner if still present
+                const loadingDiv = contentDiv.querySelector('.loading');
+                if (loadingDiv) {
+                    loadingDiv.remove();
+                }
+            } finally {
+                // Re-enable buttons after transition
+                setTimeout(() => {
+                    document.querySelectorAll('.tab-button').forEach(btn => {
+                        btn.disabled = false;
+                    });
+                    isLoadingTab = false;
+                }, 300);
             }
         }
 
@@ -463,8 +661,25 @@ app.get('/', (c) => {
             console.log(\`Iframe \${tabId} loaded successfully\`);
         }
 
-        // Initialize
-        loadTabs();
+        function handleIframeError(tabId) {
+            console.error(\`Iframe \${tabId} failed to load\`);
+            const iframe = document.getElementById(\`iframe-\${tabId}\`);
+            if (iframe) {
+                iframe.outerHTML = \`
+                    <div class="text-center p-8 text-red-600">
+                        <i class="fas fa-exclamation-triangle text-3xl mb-2"></i>
+                        <p>Failed to load infographic. Please try again later.</p>
+                    </div>
+                \`;
+            }
+        }
+
+        // Initialize with error handling
+        try {
+            loadTabs();
+        } catch (error) {
+            console.error('Initialization error:', error);
+        }
     </script>
 </body>
 </html>
@@ -518,12 +733,14 @@ app.get('/admin', (c) => {
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 leading-tight focus:outline-none focus:shadow-outline"
                         required
                         minlength="1"
+                        autocomplete="current-password"
                     >
                 </div>
                 <div id="login-error" class="text-red-600 text-sm mb-4 hidden"></div>
                 <button 
                     type="submit" 
-                    class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline"
+                    id="login-button"
+                    class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                     Login
                 </button>
@@ -609,6 +826,7 @@ app.get('/admin', (c) => {
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         placeholder="https://example.com/infographic"
                         required
+                        pattern="https?://.+"
                     >
                     <p class="text-xs text-gray-500 mt-1">Must be a valid https:// or http:// URL</p>
                 </div>
@@ -633,8 +851,9 @@ app.get('/admin', (c) => {
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         value="0"
                         min="0"
+                        max="999999"
                     >
-                    <p class="text-xs text-gray-500 mt-1">Lower numbers appear first</p>
+                    <p class="text-xs text-gray-500 mt-1">Lower numbers appear first (0-999999)</p>
                 </div>
 
                 <div id="tab-form-error" class="text-red-600 text-sm mb-4 hidden"></div>
@@ -649,7 +868,8 @@ app.get('/admin', (c) => {
                     </button>
                     <button 
                         type="submit"
-                        class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-6 rounded"
+                        id="tab-submit-btn"
+                        class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-6 rounded disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         Save
                     </button>
@@ -670,6 +890,7 @@ app.get('/admin', (c) => {
                         id="current-password"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         required
+                        autocomplete="current-password"
                     >
                 </div>
 
@@ -682,6 +903,7 @@ app.get('/admin', (c) => {
                         required
                         minlength="6"
                         maxlength="100"
+                        autocomplete="new-password"
                     >
                     <p class="text-xs text-gray-500 mt-1">Minimum 6 characters</p>
                 </div>
@@ -695,6 +917,7 @@ app.get('/admin', (c) => {
                         required
                         minlength="6"
                         maxlength="100"
+                        autocomplete="new-password"
                     >
                 </div>
 
@@ -710,7 +933,8 @@ app.get('/admin', (c) => {
                     </button>
                     <button 
                         type="submit"
-                        class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-6 rounded"
+                        id="password-submit-btn"
+                        class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-6 rounded disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         Update Password
                     </button>
@@ -724,6 +948,10 @@ app.get('/admin', (c) => {
         let isAuthenticated = false;
         let tabs = [];
 
+        // Configure axios defaults
+        axios.defaults.headers.common['Content-Type'] = 'application/json';
+        axios.defaults.timeout = 30000;  // 30 second timeout
+
         // HTML escape function to prevent XSS
         function escapeHtml(unsafe) {
             if (!unsafe) return '';
@@ -732,27 +960,47 @@ app.get('/admin', (c) => {
             return div.innerHTML;
         }
 
+        // Disable button helper
+        function disableButton(buttonId, disabled = true) {
+            const btn = document.getElementById(buttonId);
+            if (btn) {
+                btn.disabled = disabled;
+            }
+        }
+
         // Login handling
         async function handleLogin(event) {
             event.preventDefault();
             const password = document.getElementById('password-input').value;
             const errorDiv = document.getElementById('login-error');
+            
+            disableButton('login-button', true);
 
             try {
-                const response = await axios.post('/api/admin/login', { password });
-                if (response.data.success) {
+                const response = await axios.post('/api/admin/login', 
+                    { password },
+                    {
+                        headers: { 'Content-Type': 'application/json' }
+                    }
+                );
+                
+                if (response.data && response.data.success) {
                     isAuthenticated = true;
                     document.getElementById('login-screen').classList.add('hidden');
                     document.getElementById('admin-dashboard').classList.remove('hidden');
                     loadTabs();
                 } else {
-                    errorDiv.textContent = response.data.message || 'Invalid password';
+                    const message = response.data?.message || 'Invalid password';
+                    errorDiv.textContent = message;
                     errorDiv.classList.remove('hidden');
                 }
             } catch (error) {
-                const message = error.response?.data?.message || 'Login failed. Please try again.';
+                console.error('Login error:', error);
+                const message = error.response?.data?.message || error.response?.data?.error || 'Login failed. Please try again.';
                 errorDiv.textContent = message;
                 errorDiv.classList.remove('hidden');
+            } finally {
+                disableButton('login-button', false);
             }
         }
 
@@ -769,16 +1017,18 @@ app.get('/admin', (c) => {
         async function loadTabs() {
             try {
                 const response = await axios.get('/api/tabs');
-                if (response.data.success) {
-                    tabs = response.data.tabs;
+                if (response.data && response.data.success) {
+                    tabs = Array.isArray(response.data.tabs) ? response.data.tabs : [];
                     renderTabsList();
+                } else {
+                    throw new Error(response.data?.error || 'Failed to load tabs');
                 }
             } catch (error) {
                 console.error('Error loading tabs:', error);
                 document.getElementById('tabs-list').innerHTML = \`
                     <div class="text-center py-8 text-red-600">
                         <i class="fas fa-exclamation-circle text-3xl mb-2"></i>
-                        <p>Error loading tabs. Please refresh the page.</p>
+                        <p>Error loading tabs. <a href="javascript:loadTabs()" class="underline">Click to retry</a></p>
                     </div>
                 \`;
             }
@@ -788,7 +1038,7 @@ app.get('/admin', (c) => {
         function renderTabsList() {
             const listDiv = document.getElementById('tabs-list');
             
-            if (tabs.length === 0) {
+            if (!Array.isArray(tabs) || tabs.length === 0) {
                 listDiv.innerHTML = \`
                     <div class="text-center py-8 text-gray-500">
                         <i class="fas fa-inbox text-5xl mb-4"></i>
@@ -800,36 +1050,40 @@ app.get('/admin', (c) => {
 
             listDiv.innerHTML = \`
                 <div class="space-y-4">
-                    \${tabs.map(tab => \`
-                        <div class="border rounded-lg p-4 hover:shadow-md transition">
-                            <div class="flex flex-col md:flex-row justify-between items-start gap-4">
-                                <div class="flex-1 min-w-0">
-                                    <h3 class="text-xl font-bold text-gray-800 break-words">\${escapeHtml(tab.title)}</h3>
-                                    <p class="text-sm text-gray-600 mt-1 break-words">\${escapeHtml(tab.description) || 'No description'}</p>
-                                    <p class="text-xs text-blue-600 mt-2 break-all">
-                                        <i class="fas fa-link mr-1"></i>\${escapeHtml(tab.iframe_url)}
-                                    </p>
-                                    <p class="text-xs text-gray-500 mt-1">Sort Order: \${tab.sort_order}</p>
-                                </div>
-                                <div class="flex gap-2 flex-shrink-0">
-                                    <button 
-                                        onclick="editTab(\${tab.id})"
-                                        class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-sm"
-                                        title="Edit tab"
-                                    >
-                                        <i class="fas fa-edit"></i>
-                                    </button>
-                                    <button 
-                                        onclick="deleteTab(\${tab.id})"
-                                        class="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded text-sm"
-                                        title="Delete tab"
-                                    >
-                                        <i class="fas fa-trash"></i>
-                                    </button>
+                    \${tabs.map(tab => {
+                        // Validate tab data
+                        if (!tab || !tab.id) return '';
+                        
+                        return \`
+                            <div class="border rounded-lg p-4 hover:shadow-md transition">
+                                <div class="flex flex-col md:flex-row justify-between items-start gap-4">
+                                    <div class="flex-1 min-w-0">
+                                        <h3 class="text-xl font-bold text-gray-800 break-words">\${escapeHtml(tab.title || 'Untitled')}</h3>
+                                        <p class="text-sm text-gray-600 mt-1 break-words">\${escapeHtml(tab.description) || 'No description'}</p>
+                                        <p class="text-xs text-blue-600 mt-2 break-all">
+                                            <i class="fas fa-link mr-1"></i>\${escapeHtml(tab.iframe_url || '')}</p>
+                                        <p class="text-xs text-gray-500 mt-1">Sort Order: \${tab.sort_order || 0}</p>
+                                    </div>
+                                    <div class="flex gap-2 flex-shrink-0">
+                                        <button 
+                                            onclick="editTab(\${tab.id})"
+                                            class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-sm"
+                                            title="Edit tab"
+                                        >
+                                            <i class="fas fa-edit"></i>
+                                        </button>
+                                        <button 
+                                            onclick="deleteTab(\${tab.id})"
+                                            class="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded text-sm"
+                                            title="Delete tab"
+                                        >
+                                            <i class="fas fa-trash"></i>
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
-                        </div>
-                    \`).join('')}
+                        \`;
+                    }).filter(Boolean).join('')}
                 </div>
             \`;
         }
@@ -844,15 +1098,18 @@ app.get('/admin', (c) => {
         }
 
         function editTab(tabId) {
-            const tab = tabs.find(t => t.id === tabId);
-            if (!tab) return;
+            const tab = tabs.find(t => t && t.id === tabId);
+            if (!tab) {
+                alert('Tab not found');
+                return;
+            }
 
             document.getElementById('modal-title').textContent = 'Edit Tab';
             document.getElementById('edit-tab-id').value = tab.id;
-            document.getElementById('tab-title').value = tab.title;
-            document.getElementById('tab-url').value = tab.iframe_url;
+            document.getElementById('tab-title').value = tab.title || '';
+            document.getElementById('tab-url').value = tab.iframe_url || '';
             document.getElementById('tab-description').value = tab.description || '';
-            document.getElementById('tab-sort').value = tab.sort_order;
+            document.getElementById('tab-sort').value = tab.sort_order || 0;
             document.getElementById('tab-form-error').classList.add('hidden');
             document.getElementById('tab-modal').classList.add('active');
         }
@@ -873,35 +1130,49 @@ app.get('/admin', (c) => {
             };
 
             const errorDiv = document.getElementById('tab-form-error');
+            disableButton('tab-submit-btn', true);
 
             try {
+                let response;
                 if (tabId) {
                     // Update existing tab
-                    await axios.put(\`/api/admin/tabs/\${tabId}\`, tabData);
+                    response = await axios.put(\`/api/admin/tabs/\${tabId}\`, tabData);
                 } else {
                     // Create new tab
-                    await axios.post('/api/admin/tabs', tabData);
+                    response = await axios.post('/api/admin/tabs', tabData);
                 }
                 
-                closeTabModal();
-                loadTabs();
+                if (response.data && response.data.success) {
+                    closeTabModal();
+                    loadTabs();
+                } else {
+                    throw new Error(response.data?.error || 'Failed to save tab');
+                }
             } catch (error) {
                 console.error('Error saving tab:', error);
-                const message = error.response?.data?.error || 'Failed to save tab. Please try again.';
+                const message = error.response?.data?.error || error.message || 'Failed to save tab. Please try again.';
                 errorDiv.textContent = message;
                 errorDiv.classList.remove('hidden');
+            } finally {
+                disableButton('tab-submit-btn', false);
             }
         }
 
         async function deleteTab(tabId) {
-            if (!confirm('Are you sure you want to delete this tab? This action cannot be undone.')) return;
+            if (!confirm('Are you sure you want to delete this tab? This action cannot be undone.')) {
+                return;
+            }
 
             try {
-                await axios.delete(\`/api/admin/tabs/\${tabId}\`);
-                loadTabs();
+                const response = await axios.delete(\`/api/admin/tabs/\${tabId}\`);
+                if (response.data && response.data.success) {
+                    loadTabs();
+                } else {
+                    throw new Error(response.data?.error || 'Failed to delete tab');
+                }
             } catch (error) {
                 console.error('Error deleting tab:', error);
-                const message = error.response?.data?.error || 'Failed to delete tab. Please try again.';
+                const message = error.response?.data?.error || error.message || 'Failed to delete tab. Please try again.';
                 alert(message);
             }
         }
@@ -925,6 +1196,7 @@ app.get('/admin', (c) => {
             const confirmPassword = document.getElementById('confirm-password').value;
             const errorDiv = document.getElementById('password-error');
 
+            // Client-side validation
             if (newPassword !== confirmPassword) {
                 errorDiv.textContent = 'New passwords do not match';
                 errorDiv.classList.remove('hidden');
@@ -937,23 +1209,27 @@ app.get('/admin', (c) => {
                 return;
             }
 
+            disableButton('password-submit-btn', true);
+
             try {
                 const response = await axios.post('/api/admin/change-password', {
                     currentPassword,
                     newPassword
                 });
 
-                if (response.data.success) {
+                if (response.data && response.data.success) {
                     alert('Password changed successfully!');
                     closePasswordModal();
                 } else {
-                    errorDiv.textContent = response.data.message || 'Failed to change password';
-                    errorDiv.classList.remove('hidden');
+                    throw new Error(response.data?.message || response.data?.error || 'Failed to change password');
                 }
             } catch (error) {
-                const message = error.response?.data?.message || error.response?.data?.error || 'Failed to change password. Please try again.';
+                console.error('Password change error:', error);
+                const message = error.response?.data?.message || error.response?.data?.error || error.message || 'Failed to change password. Please try again.';
                 errorDiv.textContent = message;
                 errorDiv.classList.remove('hidden');
+            } finally {
+                disableButton('password-submit-btn', false);
             }
         }
 
@@ -967,6 +1243,14 @@ app.get('/admin', (c) => {
         // Close modals on background click
         document.getElementById('tab-modal').addEventListener('click', closeTabModal);
         document.getElementById('password-modal').addEventListener('click', closePasswordModal);
+        
+        // Handle page visibility changes
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && isAuthenticated) {
+                // Refresh tabs when page becomes visible again
+                loadTabs();
+            }
+        });
     </script>
 </body>
 </html>
