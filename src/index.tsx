@@ -15,6 +15,42 @@ app.use('/api/*', cors())
 app.use('/static/*', serveStatic({ root: './public' }))
 
 // ==========================================
+// Helper Functions
+// ==========================================
+
+// HTML sanitization helper to prevent XSS
+function escapeHtml(unsafe: string): string {
+  if (!unsafe) return '';
+  return unsafe
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+// Validate URL format
+function isValidUrl(url: string): boolean {
+  try {
+    const urlObj = new URL(url);
+    return urlObj.protocol === 'http:' || urlObj.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+// Validate password strength
+function isValidPassword(password: string): { valid: boolean; message: string } {
+  if (!password || password.length < 6) {
+    return { valid: false, message: 'Password must be at least 6 characters long' };
+  }
+  if (password.length > 100) {
+    return { valid: false, message: 'Password must be less than 100 characters' };
+  }
+  return { valid: true, message: '' };
+}
+
+// ==========================================
 // API Routes
 // ==========================================
 
@@ -26,10 +62,10 @@ app.get('/api/tabs', async (c) => {
     const result = await DB.prepare(`
       SELECT id, title, iframe_url, description, sort_order 
       FROM tabs 
-      ORDER BY sort_order ASC
+      ORDER BY sort_order ASC, id ASC
     `).all()
     
-    return c.json({ success: true, tabs: result.results })
+    return c.json({ success: true, tabs: result.results || [] })
   } catch (error) {
     console.error('Error fetching tabs:', error)
     return c.json({ success: false, error: 'Failed to fetch tabs' }, 500)
@@ -41,7 +77,12 @@ app.post('/api/admin/login', async (c) => {
   const { DB } = c.env
   
   try {
-    const { password } = await c.req.json()
+    const body = await c.req.json()
+    const password = body?.password
+    
+    if (!password) {
+      return c.json({ success: false, message: 'Password is required' }, 400)
+    }
     
     const result = await DB.prepare(`
       SELECT password_hash FROM admin_credentials WHERE id = 1
@@ -63,7 +104,19 @@ app.post('/api/admin/change-password', async (c) => {
   const { DB } = c.env
   
   try {
-    const { currentPassword, newPassword } = await c.req.json()
+    const body = await c.req.json()
+    const currentPassword = body?.currentPassword
+    const newPassword = body?.newPassword
+    
+    if (!currentPassword || !newPassword) {
+      return c.json({ success: false, message: 'Current and new passwords are required' }, 400)
+    }
+    
+    // Validate new password strength
+    const validation = isValidPassword(newPassword)
+    if (!validation.valid) {
+      return c.json({ success: false, message: validation.message }, 400)
+    }
     
     // Verify current password
     const result = await DB.prepare(`
@@ -93,12 +146,33 @@ app.post('/api/admin/tabs', async (c) => {
   const { DB } = c.env
   
   try {
-    const { title, iframe_url, description, sort_order } = await c.req.json()
+    const body = await c.req.json()
+    const title = body?.title?.trim()
+    const iframe_url = body?.iframe_url?.trim()
+    const description = body?.description?.trim() || ''
+    const sort_order = parseInt(body?.sort_order) || 0
+    
+    // Validate required fields
+    if (!title) {
+      return c.json({ success: false, error: 'Title is required' }, 400)
+    }
+    if (!iframe_url) {
+      return c.json({ success: false, error: 'Iframe URL is required' }, 400)
+    }
+    if (!isValidUrl(iframe_url)) {
+      return c.json({ success: false, error: 'Invalid URL format' }, 400)
+    }
+    if (title.length > 200) {
+      return c.json({ success: false, error: 'Title must be less than 200 characters' }, 400)
+    }
+    if (description.length > 1000) {
+      return c.json({ success: false, error: 'Description must be less than 1000 characters' }, 400)
+    }
     
     const result = await DB.prepare(`
       INSERT INTO tabs (title, iframe_url, description, sort_order) 
       VALUES (?, ?, ?, ?)
-    `).bind(title, iframe_url, description || '', sort_order || 0).run()
+    `).bind(title, iframe_url, description, sort_order).run()
     
     return c.json({ 
       success: true, 
@@ -117,13 +191,43 @@ app.put('/api/admin/tabs/:id', async (c) => {
   const id = c.req.param('id')
   
   try {
-    const { title, iframe_url, description, sort_order } = await c.req.json()
+    const body = await c.req.json()
+    const title = body?.title?.trim()
+    const iframe_url = body?.iframe_url?.trim()
+    const description = body?.description?.trim() || ''
+    const sort_order = parseInt(body?.sort_order) || 0
     
-    await DB.prepare(`
+    // Validate ID
+    if (!id || isNaN(parseInt(id))) {
+      return c.json({ success: false, error: 'Invalid tab ID' }, 400)
+    }
+    
+    // Validate required fields
+    if (!title) {
+      return c.json({ success: false, error: 'Title is required' }, 400)
+    }
+    if (!iframe_url) {
+      return c.json({ success: false, error: 'Iframe URL is required' }, 400)
+    }
+    if (!isValidUrl(iframe_url)) {
+      return c.json({ success: false, error: 'Invalid URL format' }, 400)
+    }
+    if (title.length > 200) {
+      return c.json({ success: false, error: 'Title must be less than 200 characters' }, 400)
+    }
+    if (description.length > 1000) {
+      return c.json({ success: false, error: 'Description must be less than 1000 characters' }, 400)
+    }
+    
+    const result = await DB.prepare(`
       UPDATE tabs 
       SET title = ?, iframe_url = ?, description = ?, sort_order = ?, updated_at = CURRENT_TIMESTAMP 
       WHERE id = ?
-    `).bind(title, iframe_url, description || '', sort_order || 0, id).run()
+    `).bind(title, iframe_url, description, sort_order, id).run()
+    
+    if (result.meta.changes === 0) {
+      return c.json({ success: false, error: 'Tab not found' }, 404)
+    }
     
     return c.json({ success: true, message: 'Tab updated successfully' })
   } catch (error) {
@@ -138,7 +242,17 @@ app.delete('/api/admin/tabs/:id', async (c) => {
   const id = c.req.param('id')
   
   try {
-    await DB.prepare(`DELETE FROM tabs WHERE id = ?`).bind(id).run()
+    // Validate ID
+    if (!id || isNaN(parseInt(id))) {
+      return c.json({ success: false, error: 'Invalid tab ID' }, 400)
+    }
+    
+    const result = await DB.prepare(`DELETE FROM tabs WHERE id = ?`).bind(id).run()
+    
+    if (result.meta.changes === 0) {
+      return c.json({ success: false, error: 'Tab not found' }, 404)
+    }
+    
     return c.json({ success: true, message: 'Tab deleted successfully' })
   } catch (error) {
     console.error('Error deleting tab:', error)
@@ -189,6 +303,12 @@ app.get('/', (c) => {
             align-items: center;
             height: 600px;
         }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
     </style>
 </head>
 <body class="bg-gray-50">
@@ -223,7 +343,14 @@ app.get('/', (c) => {
     <script>
         let tabs = [];
         let activeTabId = null;
-        let loadedIframes = new Set();
+
+        // HTML escape function to prevent XSS
+        function escapeHtml(unsafe) {
+            if (!unsafe) return '';
+            const div = document.createElement('div');
+            div.textContent = unsafe;
+            return div.innerHTML;
+        }
 
         // Fetch tabs from API
         async function loadTabs() {
@@ -231,8 +358,20 @@ app.get('/', (c) => {
                 const response = await axios.get('/api/tabs');
                 if (response.data.success) {
                     tabs = response.data.tabs;
-                    renderTabs();
-                    if (tabs.length > 0) {
+                    
+                    if (tabs.length === 0) {
+                        // Show "no tabs" message
+                        document.getElementById('tabs-navigation').innerHTML = \`
+                            <div class="text-center p-4 w-full">
+                                <p class="text-gray-500">
+                                    <i class="fas fa-inbox text-3xl mb-2"></i>
+                                    <br>No infographics available yet.
+                                </p>
+                            </div>
+                        \`;
+                        document.getElementById('tab-content').innerHTML = '';
+                    } else {
+                        renderTabs();
                         showTab(tabs[0].id);
                     }
                 }
@@ -258,7 +397,7 @@ app.get('/', (c) => {
                     onclick="showTab(\${tab.id})"
                     data-tab-id="\${tab.id}"
                 >
-                    \${tab.title}
+                    \${escapeHtml(tab.title)}
                 </button>
             \`).join('');
         }
@@ -278,42 +417,45 @@ app.get('/', (c) => {
                 }
             });
 
-            // Show content
+            // Check if content already exists
             const contentDiv = document.getElementById('tab-content');
+            let existingContent = document.getElementById(\`tab-content-\${tabId}\`);
             
-            // Only load iframe once (lazy loading)
-            if (!loadedIframes.has(tabId)) {
-                contentDiv.innerHTML = \`
+            if (!existingContent) {
+                // Create new tab content
+                const tabContent = document.createElement('div');
+                tabContent.id = \`tab-content-\${tabId}\`;
+                tabContent.className = 'tab-content';
+                tabContent.innerHTML = \`
                     <div class="mb-4">
-                        <h2 class="text-2xl font-bold text-gray-800 mb-2">\${tab.title}</h2>
-                        <p class="text-gray-600">\${tab.description || ''}</p>
+                        <h2 class="text-2xl font-bold text-gray-800 mb-2">\${escapeHtml(tab.title)}</h2>
+                        <p class="text-gray-600">\${escapeHtml(tab.description || '')}</p>
                     </div>
                     <div class="iframe-container">
                         <iframe 
-                            src="\${tab.iframe_url}" 
+                            src="\${escapeHtml(tab.iframe_url)}" 
                             id="iframe-\${tabId}"
+                            title="\${escapeHtml(tab.title)}"
                             onload="handleIframeLoad(\${tabId})"
                         ></iframe>
                     </div>
                 \`;
-                loadedIframes.add(tabId);
-            } else {
-                // Show previously loaded content
-                const existingContent = document.getElementById(\`iframe-\${tabId}\`);
-                if (existingContent) {
-                    contentDiv.innerHTML = \`
-                        <div class="mb-4">
-                            <h2 class="text-2xl font-bold text-gray-800 mb-2">\${tab.title}</h2>
-                            <p class="text-gray-600">\${tab.description || ''}</p>
-                        </div>
-                        <div class="iframe-container">
-                            <iframe 
-                                src="\${tab.iframe_url}" 
-                                id="iframe-\${tabId}"
-                            ></iframe>
-                        </div>
-                    \`;
+                contentDiv.appendChild(tabContent);
+            }
+
+            // Show only the active tab content
+            document.querySelectorAll('.tab-content').forEach(content => {
+                if (content.id === \`tab-content-\${tabId}\`) {
+                    content.classList.add('active');
+                } else {
+                    content.classList.remove('active');
                 }
+            });
+            
+            // Clear loading spinner if still present
+            const loadingDiv = contentDiv.querySelector('.loading');
+            if (loadingDiv) {
+                loadingDiv.remove();
             }
         }
 
@@ -375,6 +517,7 @@ app.get('/admin', (c) => {
                         id="password-input"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700 leading-tight focus:outline-none focus:shadow-outline"
                         required
+                        minlength="1"
                     >
                 </div>
                 <div id="login-error" class="text-red-600 text-sm mb-4 hidden"></div>
@@ -396,7 +539,7 @@ app.get('/admin', (c) => {
     <div id="admin-dashboard" class="hidden min-h-screen p-4 md:p-8">
         <div class="max-w-7xl mx-auto">
             <!-- Header -->
-            <div class="bg-white rounded-lg shadow-sm p-6 mb-6 flex justify-between items-center">
+            <div class="bg-white rounded-lg shadow-sm p-6 mb-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                 <div>
                     <h1 class="text-3xl font-bold text-gray-800">
                         <i class="fas fa-cog mr-2 text-blue-600"></i>
@@ -404,16 +547,16 @@ app.get('/admin', (c) => {
                     </h1>
                     <p class="text-gray-600 mt-2">Manage your real estate infographic tabs</p>
                 </div>
-                <div class="flex gap-2">
+                <div class="flex gap-2 flex-wrap">
                     <button 
                         onclick="showChangePasswordModal()"
-                        class="bg-gray-600 hover:bg-gray-700 text-white px-4 py-2 rounded"
+                        class="bg-gray-600 hover:bg-gray-700 text-white px-4 py-2 rounded text-sm"
                     >
                         <i class="fas fa-key mr-2"></i>Change Password
                     </button>
                     <button 
                         onclick="logout()"
-                        class="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded"
+                        class="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded text-sm"
                     >
                         <i class="fas fa-sign-out-alt mr-2"></i>Logout
                     </button>
@@ -441,7 +584,7 @@ app.get('/admin', (c) => {
 
     <!-- Add/Edit Tab Modal -->
     <div id="tab-modal" class="modal">
-        <div class="bg-white rounded-lg p-8 max-w-2xl w-full m-4">
+        <div class="bg-white rounded-lg p-8 max-w-2xl w-full m-4 max-h-screen overflow-y-auto">
             <h2 id="modal-title" class="text-2xl font-bold text-gray-800 mb-6">Add New Tab</h2>
             <form id="tab-form" onsubmit="handleTabSubmit(event)">
                 <input type="hidden" id="edit-tab-id">
@@ -453,7 +596,9 @@ app.get('/admin', (c) => {
                         id="tab-title"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         required
+                        maxlength="200"
                     >
+                    <p class="text-xs text-gray-500 mt-1">Max 200 characters</p>
                 </div>
 
                 <div class="mb-4">
@@ -465,6 +610,7 @@ app.get('/admin', (c) => {
                         placeholder="https://example.com/infographic"
                         required
                     >
+                    <p class="text-xs text-gray-500 mt-1">Must be a valid https:// or http:// URL</p>
                 </div>
 
                 <div class="mb-4">
@@ -473,8 +619,10 @@ app.get('/admin', (c) => {
                         id="tab-description"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         rows="3"
+                        maxlength="1000"
                         placeholder="Brief description or instructions for using this infographic"
                     ></textarea>
+                    <p class="text-xs text-gray-500 mt-1">Max 1000 characters</p>
                 </div>
 
                 <div class="mb-6">
@@ -484,9 +632,12 @@ app.get('/admin', (c) => {
                         id="tab-sort"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         value="0"
+                        min="0"
                     >
                     <p class="text-xs text-gray-500 mt-1">Lower numbers appear first</p>
                 </div>
+
+                <div id="tab-form-error" class="text-red-600 text-sm mb-4 hidden"></div>
 
                 <div class="flex justify-end gap-2">
                     <button 
@@ -529,7 +680,10 @@ app.get('/admin', (c) => {
                         id="new-password"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         required
+                        minlength="6"
+                        maxlength="100"
                     >
+                    <p class="text-xs text-gray-500 mt-1">Minimum 6 characters</p>
                 </div>
 
                 <div class="mb-6">
@@ -539,6 +693,8 @@ app.get('/admin', (c) => {
                         id="confirm-password"
                         class="shadow appearance-none border rounded w-full py-2 px-3 text-gray-700"
                         required
+                        minlength="6"
+                        maxlength="100"
                     >
                 </div>
 
@@ -568,6 +724,14 @@ app.get('/admin', (c) => {
         let isAuthenticated = false;
         let tabs = [];
 
+        // HTML escape function to prevent XSS
+        function escapeHtml(unsafe) {
+            if (!unsafe) return '';
+            const div = document.createElement('div');
+            div.textContent = unsafe;
+            return div.innerHTML;
+        }
+
         // Login handling
         async function handleLogin(event) {
             event.preventDefault();
@@ -582,11 +746,12 @@ app.get('/admin', (c) => {
                     document.getElementById('admin-dashboard').classList.remove('hidden');
                     loadTabs();
                 } else {
-                    errorDiv.textContent = response.data.message;
+                    errorDiv.textContent = response.data.message || 'Invalid password';
                     errorDiv.classList.remove('hidden');
                 }
             } catch (error) {
-                errorDiv.textContent = 'Login failed. Please try again.';
+                const message = error.response?.data?.message || 'Login failed. Please try again.';
+                errorDiv.textContent = message;
                 errorDiv.classList.remove('hidden');
             }
         }
@@ -596,6 +761,8 @@ app.get('/admin', (c) => {
             document.getElementById('login-screen').classList.remove('hidden');
             document.getElementById('admin-dashboard').classList.add('hidden');
             document.getElementById('password-input').value = '';
+            const errorDiv = document.getElementById('login-error');
+            errorDiv.classList.add('hidden');
         }
 
         // Load all tabs
@@ -608,6 +775,12 @@ app.get('/admin', (c) => {
                 }
             } catch (error) {
                 console.error('Error loading tabs:', error);
+                document.getElementById('tabs-list').innerHTML = \`
+                    <div class="text-center py-8 text-red-600">
+                        <i class="fas fa-exclamation-circle text-3xl mb-2"></i>
+                        <p>Error loading tabs. Please refresh the page.</p>
+                    </div>
+                \`;
             }
         }
 
@@ -629,25 +802,27 @@ app.get('/admin', (c) => {
                 <div class="space-y-4">
                     \${tabs.map(tab => \`
                         <div class="border rounded-lg p-4 hover:shadow-md transition">
-                            <div class="flex justify-between items-start">
-                                <div class="flex-1">
-                                    <h3 class="text-xl font-bold text-gray-800">\${tab.title}</h3>
-                                    <p class="text-sm text-gray-600 mt-1">\${tab.description || 'No description'}</p>
+                            <div class="flex flex-col md:flex-row justify-between items-start gap-4">
+                                <div class="flex-1 min-w-0">
+                                    <h3 class="text-xl font-bold text-gray-800 break-words">\${escapeHtml(tab.title)}</h3>
+                                    <p class="text-sm text-gray-600 mt-1 break-words">\${escapeHtml(tab.description) || 'No description'}</p>
                                     <p class="text-xs text-blue-600 mt-2 break-all">
-                                        <i class="fas fa-link mr-1"></i>\${tab.iframe_url}
+                                        <i class="fas fa-link mr-1"></i>\${escapeHtml(tab.iframe_url)}
                                     </p>
                                     <p class="text-xs text-gray-500 mt-1">Sort Order: \${tab.sort_order}</p>
                                 </div>
-                                <div class="flex gap-2 ml-4">
+                                <div class="flex gap-2 flex-shrink-0">
                                     <button 
                                         onclick="editTab(\${tab.id})"
                                         class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1 rounded text-sm"
+                                        title="Edit tab"
                                     >
                                         <i class="fas fa-edit"></i>
                                     </button>
                                     <button 
                                         onclick="deleteTab(\${tab.id})"
                                         class="bg-red-600 hover:bg-red-700 text-white px-3 py-1 rounded text-sm"
+                                        title="Delete tab"
                                     >
                                         <i class="fas fa-trash"></i>
                                     </button>
@@ -664,6 +839,7 @@ app.get('/admin', (c) => {
             document.getElementById('modal-title').textContent = 'Add New Tab';
             document.getElementById('edit-tab-id').value = '';
             document.getElementById('tab-form').reset();
+            document.getElementById('tab-form-error').classList.add('hidden');
             document.getElementById('tab-modal').classList.add('active');
         }
 
@@ -677,6 +853,7 @@ app.get('/admin', (c) => {
             document.getElementById('tab-url').value = tab.iframe_url;
             document.getElementById('tab-description').value = tab.description || '';
             document.getElementById('tab-sort').value = tab.sort_order;
+            document.getElementById('tab-form-error').classList.add('hidden');
             document.getElementById('tab-modal').classList.add('active');
         }
 
@@ -689,11 +866,13 @@ app.get('/admin', (c) => {
             
             const tabId = document.getElementById('edit-tab-id').value;
             const tabData = {
-                title: document.getElementById('tab-title').value,
-                iframe_url: document.getElementById('tab-url').value,
-                description: document.getElementById('tab-description').value,
-                sort_order: parseInt(document.getElementById('tab-sort').value)
+                title: document.getElementById('tab-title').value.trim(),
+                iframe_url: document.getElementById('tab-url').value.trim(),
+                description: document.getElementById('tab-description').value.trim(),
+                sort_order: parseInt(document.getElementById('tab-sort').value) || 0
             };
+
+            const errorDiv = document.getElementById('tab-form-error');
 
             try {
                 if (tabId) {
@@ -708,19 +887,22 @@ app.get('/admin', (c) => {
                 loadTabs();
             } catch (error) {
                 console.error('Error saving tab:', error);
-                alert('Failed to save tab. Please try again.');
+                const message = error.response?.data?.error || 'Failed to save tab. Please try again.';
+                errorDiv.textContent = message;
+                errorDiv.classList.remove('hidden');
             }
         }
 
         async function deleteTab(tabId) {
-            if (!confirm('Are you sure you want to delete this tab?')) return;
+            if (!confirm('Are you sure you want to delete this tab? This action cannot be undone.')) return;
 
             try {
                 await axios.delete(\`/api/admin/tabs/\${tabId}\`);
                 loadTabs();
             } catch (error) {
                 console.error('Error deleting tab:', error);
-                alert('Failed to delete tab. Please try again.');
+                const message = error.response?.data?.error || 'Failed to delete tab. Please try again.';
+                alert(message);
             }
         }
 
@@ -749,6 +931,12 @@ app.get('/admin', (c) => {
                 return;
             }
 
+            if (newPassword.length < 6) {
+                errorDiv.textContent = 'Password must be at least 6 characters long';
+                errorDiv.classList.remove('hidden');
+                return;
+            }
+
             try {
                 const response = await axios.post('/api/admin/change-password', {
                     currentPassword,
@@ -759,14 +947,26 @@ app.get('/admin', (c) => {
                     alert('Password changed successfully!');
                     closePasswordModal();
                 } else {
-                    errorDiv.textContent = response.data.message;
+                    errorDiv.textContent = response.data.message || 'Failed to change password';
                     errorDiv.classList.remove('hidden');
                 }
             } catch (error) {
-                errorDiv.textContent = 'Failed to change password. Please try again.';
+                const message = error.response?.data?.message || error.response?.data?.error || 'Failed to change password. Please try again.';
+                errorDiv.textContent = message;
                 errorDiv.classList.remove('hidden');
             }
         }
+
+        // Prevent modal close on click inside
+        document.querySelectorAll('.modal > div').forEach(modalContent => {
+            modalContent.addEventListener('click', (e) => {
+                e.stopPropagation();
+            });
+        });
+
+        // Close modals on background click
+        document.getElementById('tab-modal').addEventListener('click', closeTabModal);
+        document.getElementById('password-modal').addEventListener('click', closePasswordModal);
     </script>
 </body>
 </html>
