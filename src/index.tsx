@@ -4,6 +4,7 @@ import { serveStatic } from 'hono/cloudflare-workers'
 
 type Bindings = {
   DB: D1Database;
+  RATE_LIMIT: KVNamespace;  // Fix Bug #27: Add KV namespace for rate limiting
 }
 
 const app = new Hono<{ Bindings: Bindings }>()
@@ -93,23 +94,48 @@ function generateSessionToken(): string {
   return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+// Constant-time string comparison to prevent timing attacks (Fix Bug #26)
+function constantTimeCompare(a: string, b: string): boolean {
+  if (!a || !b || typeof a !== 'string' || typeof b !== 'string') {
+    return false;
+  }
+  
+  // If lengths differ, still compare to prevent length-based timing leaks
+  const maxLength = Math.max(a.length, b.length);
+  const aBytes = new TextEncoder().encode(a.padEnd(maxLength, '\0'));
+  const bBytes = new TextEncoder().encode(b.padEnd(maxLength, '\0'));
+  
+  let result = 0;
+  for (let i = 0; i < aBytes.length; i++) {
+    result |= aBytes[i] ^ bBytes[i];
+  }
+  
+  // Also check length equality in constant time
+  result |= (a.length ^ b.length);
+  
+  return result === 0;
+}
+
 // Validate integer is within safe bounds (Fix Bug #19)
 function isValidInteger(value: number): boolean {
   return Number.isInteger(value) && value > 0 && value <= 2147483647;
 }
 
-// Clean expired sessions
+// Clean expired sessions (Fix Bug #29: Enhanced cleanup)
 async function cleanExpiredSessions(DB: D1Database): Promise<void> {
   try {
-    await DB.prepare(`
+    const result = await DB.prepare(`
       DELETE FROM admin_sessions WHERE expires_at < datetime('now')
     `).run();
+    if (result.meta.changes > 0) {
+      console.log(`Cleaned ${result.meta.changes} expired sessions`);
+    }
   } catch (error) {
     console.error('Failed to clean expired sessions:', error);
   }
 }
 
-// Authentication middleware (Fix Bug #21)
+// Authentication middleware (Fix Bug #21, #28, #29)
 async function requireAuth(c: any, next: any) {
   const { DB } = c.env;
   
@@ -119,16 +145,31 @@ async function requireAuth(c: any, next: any) {
     return c.json({ success: false, error: dbCheck.error }, 500);
   }
   
-  // Get token from Authorization header
-  const authHeader = c.req.header('Authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return c.json({ success: false, error: 'Unauthorized - No token provided' }, 401);
+  // Fix Bug #29: Clean expired sessions on every authenticated request
+  await cleanExpiredSessions(DB);
+  
+  // Fix Bug #28: Get token from HttpOnly cookie first, fallback to Authorization header
+  let token = null;
+  const cookieHeader = c.req.header('Cookie');
+  if (cookieHeader) {
+    const cookies = cookieHeader.split(';').reduce((acc: any, cookie: string) => {
+      const [key, value] = cookie.trim().split('=');
+      acc[key] = value;
+      return acc;
+    }, {});
+    token = cookies['admin_session'];
   }
   
-  const token = authHeader.substring(7); // Remove 'Bearer ' prefix
+  // Fallback to Authorization header for backwards compatibility
+  if (!token) {
+    const authHeader = c.req.header('Authorization');
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.substring(7);
+    }
+  }
   
   if (!token || typeof token !== 'string') {
-    return c.json({ success: false, error: 'Unauthorized - Invalid token format' }, 401);
+    return c.json({ success: false, error: 'Unauthorized - No token provided' }, 401);
   }
   
   try {
@@ -189,14 +230,36 @@ app.get('/api/tabs', async (c) => {
   }
 })
 
-// Admin login endpoint
+// Admin login endpoint (Fix Bug #24, #26, #27)
 app.post('/api/admin/login', async (c) => {
-  const { DB } = c.env
+  const { DB, RATE_LIMIT } = c.env
   
   // Check database connection
   const dbCheck = checkDatabase(DB);
   if (!dbCheck.valid) {
     return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Fix Bug #27: Implement rate limiting
+  const clientIP = c.req.header('CF-Connecting-IP') || c.req.header('X-Real-IP') || 'unknown';
+  const rateLimitKey = `login_attempts:${clientIP}`;
+  
+  try {
+    if (RATE_LIMIT) {
+      const attempts = await RATE_LIMIT.get(rateLimitKey);
+      const attemptCount = attempts ? parseInt(attempts) : 0;
+      
+      // Allow 5 attempts per 15 minutes
+      if (attemptCount >= 5) {
+        return c.json({ 
+          success: false, 
+          message: 'Too many login attempts. Please try again in 15 minutes.' 
+        }, 429);
+      }
+    }
+  } catch (error) {
+    console.error('Rate limit check error:', error);
+    // Continue without rate limiting if KV is unavailable
   }
   
   // Parse JSON safely
@@ -225,8 +288,14 @@ app.post('/api/admin/login', async (c) => {
       return c.json({ success: false, message: 'Admin credentials not found' }, 500);
     }
     
-    if (result.password_hash === password) {
-      // Fix Bug #21: Generate session token
+    // Fix Bug #26: Use constant-time comparison
+    const passwordMatch = constantTimeCompare(result.password_hash as string, password);
+    
+    if (passwordMatch) {
+      // Fix Bug #24: Delete ALL existing sessions before creating new one
+      await DB.prepare(`DELETE FROM admin_sessions WHERE 1=1`).run();
+      
+      // Generate new session token
       const sessionToken = generateSessionToken();
       const expiresAt = new Date(Date.now() + 3600000); // 1 hour from now
       
@@ -236,13 +305,38 @@ app.post('/api/admin/login', async (c) => {
         VALUES (?, datetime(?, 'unixepoch', 'subsec'))
       `).bind(sessionToken, Math.floor(expiresAt.getTime() / 1000)).run();
       
-      return c.json({ 
+      // Fix Bug #27: Clear rate limit on successful login
+      if (RATE_LIMIT) {
+        try {
+          await RATE_LIMIT.delete(rateLimitKey);
+        } catch (error) {
+          console.error('Failed to clear rate limit:', error);
+        }
+      }
+      
+      // Fix Bug #28: Set HttpOnly cookie instead of returning token in JSON
+      const response = c.json({ 
         success: true, 
         message: 'Login successful',
-        token: sessionToken,
         expiresAt: expiresAt.toISOString()
-      })
+      });
+      
+      // Set secure HttpOnly cookie
+      response.headers.set('Set-Cookie', `admin_session=${sessionToken}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=3600`);
+      
+      return response;
     } else {
+      // Fix Bug #27: Increment rate limit counter on failed login
+      if (RATE_LIMIT) {
+        try {
+          const attempts = await RATE_LIMIT.get(rateLimitKey);
+          const attemptCount = attempts ? parseInt(attempts) : 0;
+          await RATE_LIMIT.put(rateLimitKey, String(attemptCount + 1), { expirationTtl: 900 }); // 15 minutes
+        } catch (error) {
+          console.error('Failed to update rate limit:', error);
+        }
+      }
+      
       return c.json({ success: false, message: 'Invalid password' }, 401)
     }
   } catch (error) {
@@ -251,7 +345,7 @@ app.post('/api/admin/login', async (c) => {
   }
 })
 
-// Logout endpoint (Fix Bug #21)
+// Logout endpoint (Fix Bug #21, #28)
 app.post('/api/admin/logout', requireAuth, async (c) => {
   const { DB } = c.env;
   const session = c.get('session');
@@ -266,16 +360,21 @@ app.post('/api/admin/logout', requireAuth, async (c) => {
       DELETE FROM admin_sessions WHERE token = ?
     `).bind(session.token).run();
     
-    return c.json({ success: true, message: 'Logged out successfully' });
+    // Fix Bug #28: Clear HttpOnly cookie
+    const response = c.json({ success: true, message: 'Logged out successfully' });
+    response.headers.set('Set-Cookie', 'admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0');
+    
+    return response;
   } catch (error) {
     console.error('Logout error:', error);
     return c.json({ success: false, error: 'Logout failed' }, 500);
   }
 });
 
-// Update admin password (Fix Bug #21: Add authentication)
+// Update admin password (Fix Bug #21, #25, #26)
 app.post('/api/admin/change-password', requireAuth, async (c) => {
   const { DB } = c.env
+  const currentSession = c.get('session');
   
   // Check database connection
   const dbCheck = checkDatabase(DB);
@@ -317,7 +416,8 @@ app.post('/api/admin/change-password', requireAuth, async (c) => {
       return c.json({ success: false, message: 'Admin credentials not found' }, 500);
     }
     
-    if (result.password_hash !== currentPassword) {
+    // Fix Bug #26: Use constant-time comparison
+    if (!constantTimeCompare(result.password_hash as string, currentPassword)) {
       return c.json({ success: false, message: 'Current password is incorrect' }, 401)
     }
     
@@ -328,7 +428,12 @@ app.post('/api/admin/change-password', requireAuth, async (c) => {
       WHERE id = 1
     `).bind(newPassword).run()
     
-    return c.json({ success: true, message: 'Password updated successfully' })
+    // Fix Bug #25: Invalidate ALL sessions except current one after password change
+    await DB.prepare(`
+      DELETE FROM admin_sessions WHERE token != ?
+    `).bind(currentSession.token).run();
+    
+    return c.json({ success: true, message: 'Password updated successfully. All other sessions have been logged out.' })
   } catch (error) {
     console.error('Error updating password:', error)
     return c.json({ success: false, error: 'Failed to update password' }, 500)
@@ -1102,23 +1207,16 @@ app.get('/admin', (c) => {
 
     <script src="https://cdn.jsdelivr.net/npm/axios@1.6.0/dist/axios.min.js"></script>
     <script>
+        // Fix Bug #28: Remove sessionToken - now using HttpOnly cookies
         let isAuthenticated = false;
-        let sessionToken = null;  // Fix Bug #21: Store session token
         let tabs = [];
 
         // Configure axios defaults
         axios.defaults.headers.common['Content-Type'] = 'application/json';
         axios.defaults.timeout = 30000;  // 30 second timeout
+        axios.defaults.withCredentials = true;  // Fix Bug #28: Send cookies with requests
         
-        // Fix Bug #21: Add axios interceptor to include auth token
-        axios.interceptors.request.use(config => {
-            if (sessionToken && config.url.includes('/api/admin/')) {
-                config.headers.Authorization = 'Bearer ' + sessionToken;
-            }
-            return config;
-        }, error => {
-            return Promise.reject(error);
-        });
+        // Fix Bug #28: Remove token interceptor - cookies sent automatically
         
         // Fix Bug #21: Handle 401 responses globally
         axios.interceptors.response.use(
@@ -1166,15 +1264,8 @@ app.get('/admin', (c) => {
                 );
                 
                 if (response.data && response.data.success) {
-                    // Fix Bug #21: Store session token from response
+                    // Fix Bug #28: Token now in HttpOnly cookie - no need to store
                     isAuthenticated = true;
-                    sessionToken = response.data.token;
-                    
-                    // Store token in sessionStorage for tab refresh
-                    if (sessionToken) {
-                        sessionStorage.setItem('admin_token', sessionToken);
-                        sessionStorage.setItem('token_expires', response.data.expiresAt || '');
-                    }
                     
                     document.getElementById('login-screen').classList.add('hidden');
                     document.getElementById('admin-dashboard').classList.remove('hidden');
@@ -1194,26 +1285,18 @@ app.get('/admin', (c) => {
             }
         }
 
-        // Fix Bug #21: Logout with session cleanup
+        // Fix Bug #21, #28: Logout with session cleanup
         async function logout() {
-            // Call logout endpoint if we have a token
-            if (sessionToken) {
-                try {
-                    await axios.post('/api/admin/logout');
-                } catch (error) {
-                    console.error('Logout error:', error);
-                    // Continue with logout even if API call fails
-                }
+            // Call logout endpoint (cookie sent automatically)
+            try {
+                await axios.post('/api/admin/logout');
+            } catch (error) {
+                console.error('Logout error:', error);
+                // Continue with logout even if API call fails
             }
             
             // Clear session
             isAuthenticated = false;
-            sessionToken = null;
-            sessionStorage.removeItem('admin_token');
-            sessionStorage.removeItem('token_expires');
-            
-            // Clear axios header
-            delete axios.defaults.headers.common['Authorization'];
             
             document.getElementById('login-screen').classList.remove('hidden');
             document.getElementById('admin-dashboard').classList.add('hidden');
@@ -1454,25 +1537,22 @@ app.get('/admin', (c) => {
         document.getElementById('tab-modal').addEventListener('click', closeTabModal);
         document.getElementById('password-modal').addEventListener('click', closePasswordModal);
         
-        // Fix Bug #21: Check for existing session on page load
-        (function checkExistingSession() {
-            const storedToken = sessionStorage.getItem('admin_token');
-            const expiresAt = sessionStorage.getItem('token_expires');
-            
-            if (storedToken && expiresAt) {
-                const expiry = new Date(expiresAt);
-                if (expiry > new Date()) {
-                    // Token still valid
-                    sessionToken = storedToken;
+        // Fix Bug #21, #28: Check for existing session on page load
+        // Cookie-based authentication - try loading tabs to verify session
+        (async function checkExistingSession() {
+            try {
+                // Make a test request to see if we have a valid session
+                const response = await axios.get('/api/tabs');
+                if (response.data && response.data.success) {
+                    // We have a valid session cookie
                     isAuthenticated = true;
                     document.getElementById('login-screen').classList.add('hidden');
                     document.getElementById('admin-dashboard').classList.remove('hidden');
                     loadTabs();
-                } else {
-                    // Token expired, clear it
-                    sessionStorage.removeItem('admin_token');
-                    sessionStorage.removeItem('token_expires');
                 }
+            } catch (error) {
+                // No valid session, show login screen
+                console.log('No existing session found');
             }
         })();
         

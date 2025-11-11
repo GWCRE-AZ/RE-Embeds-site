@@ -12,5 +12,12 @@
       "database_name": "infographics-tabs",
       "database_id": "local-development-db"
     }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "RATE_LIMIT",
+      "id": "local-rate-limit-kv",
+      "preview_id": "local-rate-limit-kv"
+    }
   ]
 }
