@@ -9,8 +9,30 @@ type Bindings = {
 
 const app = new Hono<{ Bindings: Bindings }>()
 
-// Enable CORS
-app.use('/api/*', cors())
+// Enable CORS with secure configuration (Fix Bug #34)
+app.use('/api/*', cors({
+  origin: (origin) => {
+    // Allow requests with no origin (like mobile apps, curl, Postman)
+    if (!origin) return origin;
+    
+    // Allow same-origin requests
+    // In production, this will be your Cloudflare Pages domain
+    const allowedOrigins = [
+      /^https?:\/\/localhost(:[0-9]+)?$/,  // Local development
+      /^https?:\/\/127\.0\.0\.1(:[0-9]+)?$/,  // Local development
+      /^https:\/\/.*\.pages\.dev$/,  // Cloudflare Pages preview/production
+      /^https:\/\/.*\.sandbox\.novita\.ai$/  // Sandbox environment
+    ];
+    
+    // Check if origin matches allowed patterns
+    const isAllowed = allowedOrigins.some(pattern => pattern.test(origin));
+    return isAllowed ? origin : null;
+  },
+  credentials: true,  // Allow cookies to be sent
+  allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 600  // Cache preflight requests for 10 minutes
+}))
 
 // Serve static files
 app.use('/static/*', serveStatic({ root: './public' }))
@@ -125,14 +147,16 @@ function parseCookies(cookieHeader: string): Record<string, string> {
   return cookies;
 }
 
-// Validate IP address format (Fix Bug #32)
+// Validate IP address format (Fix Bug #32, #33)
 function isValidIPAddress(ip: string): boolean {
   if (!ip || typeof ip !== 'string') return false;
   
   // IPv4 regex
   const ipv4Regex = /^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
-  // IPv6 regex (simplified)
-  const ipv6Regex = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|::1|::)$/;
+  
+  // IPv6 regex (comprehensive) - Fix Bug #33
+  // Matches all valid IPv6 formats including compressed notation
+  const ipv6Regex = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))$/;
   
   return ipv4Regex.test(ip) || ipv6Regex.test(ip);
 }
@@ -1300,7 +1324,7 @@ app.get('/admin', (c) => {
         // Configure axios defaults
         axios.defaults.headers.common['Content-Type'] = 'application/json';
         axios.defaults.timeout = 30000;  // 30 second timeout
-        axios.defaults.withCredentials = true;  // Fix Bug #28: Send cookies with requests
+        axios.defaults.withCredentials = true;  // Fix Bug #28, #34: Send cookies with requests (CORS credentials)
         
         // Fix Bug #28: Remove token interceptor - cookies sent automatically
         
