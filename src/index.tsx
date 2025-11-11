@@ -84,14 +84,19 @@ function isValidPassword(password: string): { valid: boolean; message: string } 
   return { valid: true, message: '' };
 }
 
-// Parse JSON safely with error handling
+// Parse JSON safely with error handling (Fix Bug #38)
 async function safeParseJSON(c: any): Promise<{ success: boolean; data?: any; error?: string }> {
   try {
     // Get content-type from headers
     const contentType = c.req.raw.headers.get('content-type') || '';
+    
+    // Fix Bug #38: Warn but don't reject if Content-Type is missing
+    // Some HTTP clients (curl, older browsers) may not set proper Content-Type
+    // Let JSON.parse() handle validation instead of header check
     if (!contentType.includes('application/json')) {
-      return { success: false, error: 'Content-Type must be application/json' };
+      console.warn('Request missing Content-Type: application/json header, attempting parse anyway');
     }
+    
     const data = await c.req.json();
     return { success: true, data };
   } catch (error) {
@@ -694,6 +699,41 @@ app.put('/api/admin/tabs/:id', requireAuth, async (c) => {
   } catch (error) {
     console.error('Error updating tab:', error)
     return c.json({ success: false, error: 'Failed to update tab' }, 500)
+  }
+})
+
+// Get single tab (admin endpoint) (Fix Bug #37: Add missing GET endpoint)
+app.get('/api/admin/tabs/:id', requireAuth, async (c) => {
+  const { DB } = c.env
+  const id = c.req.param('id')
+  
+  // Check database connection
+  const dbCheck = checkDatabase(DB);
+  if (!dbCheck.valid) {
+    return c.json({ success: false, error: dbCheck.error }, 500);
+  }
+  
+  // Validate ID
+  const tabId = safeParseInt(id, -1);
+  if (!isValidInteger(tabId)) {
+    return c.json({ success: false, error: 'Invalid tab ID - must be positive integer within safe bounds' }, 400)
+  }
+  
+  try {
+    const tab = await DB.prepare(`
+      SELECT id, title, iframe_url, description, sort_order, created_at, updated_at
+      FROM tabs 
+      WHERE id = ?
+    `).bind(tabId).first()
+    
+    if (!tab) {
+      return c.json({ success: false, error: 'Tab not found' }, 404)
+    }
+    
+    return c.json({ success: true, tab })
+  } catch (error) {
+    console.error('Error fetching tab:', error)
+    return c.json({ success: false, error: 'Failed to fetch tab' }, 500)
   }
 })
 
@@ -1502,21 +1542,31 @@ app.get('/admin', (c) => {
             document.getElementById('tab-modal').classList.add('active');
         }
 
-        function editTab(tabId) {
-            const tab = tabs.find(t => t && t.id === tabId);
-            if (!tab) {
-                alert('Tab not found');
-                return;
+        // Fix Bug #37: Fetch fresh tab data from server instead of using stale cache
+        async function editTab(tabId) {
+            try {
+                // Fetch fresh tab data from server
+                const response = await axios.get('/api/admin/tabs/' + tabId);
+                
+                if (!response.data || !response.data.success || !response.data.tab) {
+                    throw new Error(response.data?.error || 'Tab not found');
+                }
+                
+                const tab = response.data.tab;
+                
+                document.getElementById('modal-title').textContent = 'Edit Tab';
+                document.getElementById('edit-tab-id').value = tab.id;
+                document.getElementById('tab-title').value = tab.title || '';
+                document.getElementById('tab-url').value = tab.iframe_url || '';
+                document.getElementById('tab-description').value = tab.description || '';
+                document.getElementById('tab-sort').value = tab.sort_order || 0;
+                document.getElementById('tab-form-error').classList.add('hidden');
+                document.getElementById('tab-modal').classList.add('active');
+            } catch (error) {
+                console.error('Error fetching tab for edit:', error);
+                const message = error.response?.data?.error || error.message || 'Failed to load tab data';
+                alert('Error: ' + message);
             }
-
-            document.getElementById('modal-title').textContent = 'Edit Tab';
-            document.getElementById('edit-tab-id').value = tab.id;
-            document.getElementById('tab-title').value = tab.title || '';
-            document.getElementById('tab-url').value = tab.iframe_url || '';
-            document.getElementById('tab-description').value = tab.description || '';
-            document.getElementById('tab-sort').value = tab.sort_order || 0;
-            document.getElementById('tab-form-error').classList.add('hidden');
-            document.getElementById('tab-modal').classList.add('active');
         }
 
         function closeTabModal() {
