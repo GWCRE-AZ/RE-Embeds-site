@@ -94,6 +94,81 @@ function generateSessionToken(): string {
   return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+// Parse cookies safely (Fix Bug #30)
+function parseCookies(cookieHeader: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') {
+    return cookies;
+  }
+  
+  cookieHeader.split(';').forEach(cookie => {
+    const trimmed = cookie.trim();
+    const equalsIndex = trimmed.indexOf('=');
+    
+    if (equalsIndex > 0) {
+      const key = trimmed.substring(0, equalsIndex).trim();
+      const value = trimmed.substring(equalsIndex + 1).trim();
+      
+      // Only store first occurrence (prevent overwrites)
+      if (key && !cookies[key]) {
+        try {
+          // URL decode the value
+          cookies[key] = decodeURIComponent(value);
+        } catch (error) {
+          // If decode fails, use raw value
+          cookies[key] = value;
+        }
+      }
+    }
+  });
+  
+  return cookies;
+}
+
+// Validate IP address format (Fix Bug #32)
+function isValidIPAddress(ip: string): boolean {
+  if (!ip || typeof ip !== 'string') return false;
+  
+  // IPv4 regex
+  const ipv4Regex = /^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
+  // IPv6 regex (simplified)
+  const ipv6Regex = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|::1|::)$/;
+  
+  return ipv4Regex.test(ip) || ipv6Regex.test(ip);
+}
+
+// Get client IP address safely (Fix Bug #32)
+function getClientIP(c: any): string {
+  // Cloudflare-specific header (most reliable)
+  const cfIP = c.req.header('CF-Connecting-IP');
+  if (cfIP && isValidIPAddress(cfIP)) {
+    return cfIP;
+  }
+  
+  // Fallback to X-Real-IP
+  const realIP = c.req.header('X-Real-IP');
+  if (realIP && isValidIPAddress(realIP)) {
+    return realIP;
+  }
+  
+  // Fallback to X-Forwarded-For (take first IP)
+  const forwardedFor = c.req.header('X-Forwarded-For');
+  if (forwardedFor) {
+    const firstIP = forwardedFor.split(',')[0].trim();
+    if (isValidIPAddress(firstIP)) {
+      return firstIP;
+    }
+  }
+  
+  // Last resort: generate a unique identifier based on headers
+  // This prevents all users from sharing the same 'unknown' bucket
+  const userAgent = c.req.header('User-Agent') || '';
+  const acceptLang = c.req.header('Accept-Language') || '';
+  const fallbackId = `fallback_${userAgent.substring(0, 20)}_${acceptLang.substring(0, 10)}`;
+  
+  return fallbackId.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
 // Constant-time string comparison to prevent timing attacks (Fix Bug #26)
 function constantTimeCompare(a: string, b: string): boolean {
   if (!a || !b || typeof a !== 'string' || typeof b !== 'string') {
@@ -148,15 +223,11 @@ async function requireAuth(c: any, next: any) {
   // Fix Bug #29: Clean expired sessions on every authenticated request
   await cleanExpiredSessions(DB);
   
-  // Fix Bug #28: Get token from HttpOnly cookie first, fallback to Authorization header
+  // Fix Bug #28, #30: Get token from HttpOnly cookie first, fallback to Authorization header
   let token = null;
   const cookieHeader = c.req.header('Cookie');
   if (cookieHeader) {
-    const cookies = cookieHeader.split(';').reduce((acc: any, cookie: string) => {
-      const [key, value] = cookie.trim().split('=');
-      acc[key] = value;
-      return acc;
-    }, {});
+    const cookies = parseCookies(cookieHeader);
     token = cookies['admin_session'];
   }
   
@@ -240,8 +311,8 @@ app.post('/api/admin/login', async (c) => {
     return c.json({ success: false, error: dbCheck.error }, 500);
   }
   
-  // Fix Bug #27: Implement rate limiting
-  const clientIP = c.req.header('CF-Connecting-IP') || c.req.header('X-Real-IP') || 'unknown';
+  // Fix Bug #27, #32: Implement rate limiting with proper IP validation
+  const clientIP = getClientIP(c);
   const rateLimitKey = `login_attempts:${clientIP}`;
   
   try {
@@ -344,6 +415,21 @@ app.post('/api/admin/login', async (c) => {
     return c.json({ success: false, error: 'Login failed' }, 500)
   }
 })
+
+// Session check endpoint (Fix Bug #31)
+app.get('/api/admin/session/check', requireAuth, async (c) => {
+  const session = c.get('session');
+  
+  if (!session) {
+    return c.json({ success: false, authenticated: false }, 401);
+  }
+  
+  return c.json({ 
+    success: true, 
+    authenticated: true,
+    expiresAt: session.expires_at 
+  });
+});
 
 // Logout endpoint (Fix Bug #21, #28)
 app.post('/api/admin/logout', requireAuth, async (c) => {
@@ -1537,13 +1623,13 @@ app.get('/admin', (c) => {
         document.getElementById('tab-modal').addEventListener('click', closeTabModal);
         document.getElementById('password-modal').addEventListener('click', closePasswordModal);
         
-        // Fix Bug #21, #28: Check for existing session on page load
-        // Cookie-based authentication - try loading tabs to verify session
+        // Fix Bug #21, #28, #31: Check for existing session on page load
+        // Cookie-based authentication - call authenticated endpoint to verify session
         (async function checkExistingSession() {
             try {
-                // Make a test request to see if we have a valid session
-                const response = await axios.get('/api/tabs');
-                if (response.data && response.data.success) {
+                // Make a test request to AUTHENTICATED endpoint to verify session
+                const response = await axios.get('/api/admin/session/check');
+                if (response.data && response.data.success && response.data.authenticated) {
                     // We have a valid session cookie
                     isAuthenticated = true;
                     document.getElementById('login-screen').classList.add('hidden');
