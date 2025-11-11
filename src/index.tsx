@@ -154,9 +154,10 @@ function isValidIPAddress(ip: string): boolean {
   // IPv4 regex
   const ipv4Regex = /^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
   
-  // IPv6 regex (comprehensive) - Fix Bug #33
-  // Matches all valid IPv6 formats including compressed notation
-  const ipv6Regex = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))$/;
+  // IPv6 regex (comprehensive) - Fix Bug #33, #35
+  // Matches all valid IPv6 formats including compressed notation and zone IDs
+  // Zone ID pattern allows: letters, numbers, underscore, dot, hyphen (e.g., %eth0-1, %vlan_10, %en0.100)
+  const ipv6Regex = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[\p{L}\p{N}_.-]+|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))(%[\p{L}\p{N}_.-]+)?$/u;
   
   return ipv4Regex.test(ip) || ipv6Regex.test(ip);
 }
@@ -416,8 +417,10 @@ app.post('/api/admin/login', async (c) => {
         expiresAt: expiresAt.toISOString()
       });
       
-      // Set secure HttpOnly cookie
-      response.headers.set('Set-Cookie', `admin_session=${sessionToken}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=3600`);
+      // Set secure HttpOnly cookie (Fix Bug #36: Use SameSite=Lax for better UX)
+      // SameSite=Lax allows GET navigation from external sources (email links, OAuth)
+      // while still protecting against CSRF on state-changing operations (POST/PUT/DELETE)
+      response.headers.set('Set-Cookie', `admin_session=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=3600`);
       
       return response;
     } else {
@@ -470,9 +473,9 @@ app.post('/api/admin/logout', requireAuth, async (c) => {
       DELETE FROM admin_sessions WHERE token = ?
     `).bind(session.token).run();
     
-    // Fix Bug #28: Clear HttpOnly cookie
+    // Fix Bug #28, #36: Clear HttpOnly cookie with SameSite=Lax
     const response = c.json({ success: true, message: 'Logged out successfully' });
-    response.headers.set('Set-Cookie', 'admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0');
+    response.headers.set('Set-Cookie', 'admin_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0');
     
     return response;
   } catch (error) {
