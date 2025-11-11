@@ -40,6 +40,13 @@ function isValidUrl(url: string): boolean {
   }
 }
 
+// Safe parseInt that never returns NaN
+function safeParseInt(value: any, defaultValue: number = 0): number {
+  if (value === null || value === undefined) return defaultValue;
+  const parsed = parseInt(value, 10);
+  return (isNaN(parsed) || !isFinite(parsed)) ? defaultValue : parsed;
+}
+
 // Validate password strength
 function isValidPassword(password: string): { valid: boolean; message: string } {
   if (!password || typeof password !== 'string') {
@@ -57,13 +64,15 @@ function isValidPassword(password: string): { valid: boolean; message: string } 
 // Parse JSON safely with error handling
 async function safeParseJSON(c: any): Promise<{ success: boolean; data?: any; error?: string }> {
   try {
-    const contentType = c.req.header('content-type') || '';
+    // Get content-type from headers
+    const contentType = c.req.raw.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
       return { success: false, error: 'Content-Type must be application/json' };
     }
     const data = await c.req.json();
     return { success: true, data };
   } catch (error) {
+    console.error('JSON parse error:', error);
     return { success: false, error: 'Invalid JSON in request body' };
   }
 }
