@@ -226,6 +226,114 @@ function isValidInteger(value: number): boolean {
   return Number.isInteger(value) && value > 0 && value <= 2147483647;
 }
 
+// Fix Bug #41: Implement secure password hashing using PBKDF2
+async function hashPassword(password: string): Promise<string> {
+  // Generate a random salt
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+
+  // Convert password to ArrayBuffer
+  const encoder = new TextEncoder();
+  const passwordBuffer = encoder.encode(password);
+
+  // Import password as a CryptoKey
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    passwordBuffer,
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+
+  // Derive hash using PBKDF2 with 100,000 iterations
+  const hashBuffer = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: salt,
+      iterations: 100000,
+      hash: 'SHA-256'
+    },
+    keyMaterial,
+    256 // 256 bits = 32 bytes
+  );
+
+  // Combine salt and hash into a single string
+  const hashArray = new Uint8Array(hashBuffer);
+  const combined = new Uint8Array(salt.length + hashArray.length);
+  combined.set(salt);
+  combined.set(hashArray, salt.length);
+
+  // Convert to base64 for storage
+  return btoa(String.fromCharCode(...combined));
+}
+
+// Fix Bug #41: Verify password against stored hash (with backwards compatibility)
+async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  // Check if this is a legacy plaintext password (backwards compatibility)
+  // Hashed passwords are base64 encoded and much longer than typical passwords
+  if (storedHash.length < 40 || !/^[A-Za-z0-9+/]+=*$/.test(storedHash)) {
+    // Legacy plaintext password - use constant-time comparison
+    console.warn('Legacy plaintext password detected - please change password to enable hashing');
+    return constantTimeCompare(storedHash, password);
+  }
+
+  try {
+    // Decode the stored hash
+    const combined = Uint8Array.from(atob(storedHash), c => c.charCodeAt(0));
+
+    // Validate decoded length (16 byte salt + 32 byte hash = 48 bytes)
+    if (combined.length !== 48) {
+      console.error('Invalid hash format - length mismatch');
+      return false;
+    }
+
+    // Extract salt (first 16 bytes) and hash (remaining bytes)
+    const salt = combined.slice(0, 16);
+    const storedHashArray = combined.slice(16);
+
+    // Convert password to ArrayBuffer
+    const encoder = new TextEncoder();
+    const passwordBuffer = encoder.encode(password);
+
+    // Import password as a CryptoKey
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      passwordBuffer,
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits']
+    );
+
+    // Derive hash using same parameters
+    const hashBuffer = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: salt,
+        iterations: 100000,
+        hash: 'SHA-256'
+      },
+      keyMaterial,
+      256
+    );
+
+    const hashArray = new Uint8Array(hashBuffer);
+
+    // Compare hashes in constant time
+    if (hashArray.length !== storedHashArray.length) {
+      return false;
+    }
+
+    let result = 0;
+    for (let i = 0; i < hashArray.length; i++) {
+      result |= hashArray[i] ^ storedHashArray[i];
+    }
+
+    return result === 0;
+  } catch (error) {
+    console.error('Password verification error:', error);
+    return false;
+  }
+}
+
 // Clean expired sessions (Fix Bug #29: Enhanced cleanup)
 async function cleanExpiredSessions(DB: D1Database): Promise<void> {
   try {
@@ -348,7 +456,8 @@ app.post('/api/admin/login', async (c) => {
   try {
     if (RATE_LIMIT) {
       const attempts = await RATE_LIMIT.get(rateLimitKey);
-      const attemptCount = attempts ? parseInt(attempts) : 0;
+      // Fix Bug #43: Always specify radix parameter for parseInt
+      const attemptCount = attempts ? parseInt(attempts, 10) : 0;
       
       // Allow 5 attempts per 15 minutes
       if (attemptCount >= 5) {
@@ -388,9 +497,9 @@ app.post('/api/admin/login', async (c) => {
     if (!result) {
       return c.json({ success: false, message: 'Admin credentials not found' }, 500);
     }
-    
-    // Fix Bug #26: Use constant-time comparison
-    const passwordMatch = constantTimeCompare(result.password_hash as string, password);
+
+    // Fix Bug #41: Use secure password verification with hashing
+    const passwordMatch = await verifyPassword(password, result.password_hash as string);
     
     if (passwordMatch) {
       // Fix Bug #24: Delete ALL existing sessions before creating new one
@@ -433,7 +542,8 @@ app.post('/api/admin/login', async (c) => {
       if (RATE_LIMIT) {
         try {
           const attempts = await RATE_LIMIT.get(rateLimitKey);
-          const attemptCount = attempts ? parseInt(attempts) : 0;
+          // Fix Bug #43: Always specify radix parameter for parseInt
+          const attemptCount = attempts ? parseInt(attempts, 10) : 0;
           await RATE_LIMIT.put(rateLimitKey, String(attemptCount + 1), { expirationTtl: 900 }); // 15 minutes
         } catch (error) {
           console.error('Failed to update rate limit:', error);
@@ -533,18 +643,20 @@ app.post('/api/admin/change-password', requireAuth, async (c) => {
     if (!result) {
       return c.json({ success: false, message: 'Admin credentials not found' }, 500);
     }
-    
-    // Fix Bug #26: Use constant-time comparison
-    if (!constantTimeCompare(result.password_hash as string, currentPassword)) {
+
+    // Fix Bug #41: Verify current password with secure hashing
+    const currentPasswordMatch = await verifyPassword(currentPassword, result.password_hash as string);
+    if (!currentPasswordMatch) {
       return c.json({ success: false, message: 'Current password is incorrect' }, 401)
     }
-    
-    // Update to new password
+
+    // Fix Bug #41: Hash new password before storing
+    const newPasswordHash = await hashPassword(newPassword);
     await DB.prepare(`
-      UPDATE admin_credentials 
-      SET password_hash = ?, updated_at = CURRENT_TIMESTAMP 
+      UPDATE admin_credentials
+      SET password_hash = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = 1
-    `).bind(newPassword).run()
+    `).bind(newPasswordHash).run()
     
     // Fix Bug #25: Invalidate ALL sessions except current one after password change
     await DB.prepare(`
@@ -985,7 +1097,8 @@ app.get('/', (c) => {
                 // Update active state on buttons
                 document.querySelectorAll('.tab-button').forEach(btn => {
                     btn.disabled = true;  // Disable during transition
-                    if (btn.dataset.tabId == tabId) {
+                    // Fix Bug #42: Use strict equality with type conversion
+                    if (Number(btn.dataset.tabId) === tabId) {
                         btn.classList.add('active');
                     } else {
                         btn.classList.remove('active');
@@ -1598,7 +1711,8 @@ app.get('/admin', (c) => {
                 title: document.getElementById('tab-title').value.trim(),
                 iframe_url: document.getElementById('tab-url').value.trim(),
                 description: document.getElementById('tab-description').value.trim(),
-                sort_order: parseInt(document.getElementById('tab-sort').value) || 0
+                // Fix Bug #43: Always specify radix parameter for parseInt
+                sort_order: parseInt(document.getElementById('tab-sort').value, 10) || 0
             };
 
             const errorDiv = document.getElementById('tab-form-error');

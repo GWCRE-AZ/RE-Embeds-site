@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS admin_credentials (
 -- Create indexes
 CREATE INDEX IF NOT EXISTS idx_tabs_sort_order ON tabs(sort_order);
 
--- Insert default admin password (will be 'admin123' - CHANGE THIS!)
--- Password hash for 'admin123' using simple hash (you should change this in production)
+-- Insert default admin password (will be 'admin123' - CHANGE IMMEDIATELY!)
+-- Fix Bug #41: Default is plaintext for initial setup only
+-- IMPORTANT: Change this password immediately after first login to enable secure PBKDF2 hashing
+-- The system will automatically hash new passwords when changed via the admin panel
 INSERT INTO admin_credentials (id, password_hash) VALUES (1, 'admin123');
