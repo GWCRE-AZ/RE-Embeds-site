@@ -1363,22 +1363,26 @@ app.get('/admin', (c) => {
         // Fix Bug #28: Remove sessionToken - now using HttpOnly cookies
         let isAuthenticated = false;
         let tabs = [];
+        let isLoggingOut = false;  // Fix Bug #40: Prevent logout loop
 
         // Configure axios defaults
         axios.defaults.headers.common['Content-Type'] = 'application/json';
         axios.defaults.timeout = 30000;  // 30 second timeout
         axios.defaults.withCredentials = true;  // Fix Bug #28, #34: Send cookies with requests (CORS credentials)
-        
+
         // Fix Bug #28: Remove token interceptor - cookies sent automatically
-        
-        // Fix Bug #21: Handle 401 responses globally
+
+        // Fix Bug #21, #40: Handle 401 responses globally with logout guard
         axios.interceptors.response.use(
             response => response,
             error => {
                 if (error.response && error.response.status === 401) {
                     // Session expired or invalid
-                    console.warn('Session expired, logging out...');
-                    logout();
+                    // Fix Bug #40: Only trigger logout if not already logging out
+                    if (!isLoggingOut) {
+                        console.warn('Session expired, logging out...');
+                        logout();
+                    }
                 }
                 return Promise.reject(error);
             }
@@ -1438,24 +1442,37 @@ app.get('/admin', (c) => {
             }
         }
 
-        // Fix Bug #21, #28: Logout with session cleanup
+        // Fix Bug #21, #28, #40: Logout with session cleanup and loop prevention
         async function logout() {
-            // Call logout endpoint (cookie sent automatically)
-            try {
-                await axios.post('/api/admin/logout');
-            } catch (error) {
-                console.error('Logout error:', error);
-                // Continue with logout even if API call fails
+            // Fix Bug #40: Prevent concurrent logout calls
+            if (isLoggingOut) {
+                console.log('Logout already in progress, skipping...');
+                return;
             }
-            
-            // Clear session
-            isAuthenticated = false;
-            
-            document.getElementById('login-screen').classList.remove('hidden');
-            document.getElementById('admin-dashboard').classList.add('hidden');
-            document.getElementById('password-input').value = '';
-            const errorDiv = document.getElementById('login-error');
-            errorDiv.classList.add('hidden');
+
+            isLoggingOut = true;
+
+            try {
+                // Call logout endpoint (cookie sent automatically)
+                try {
+                    await axios.post('/api/admin/logout');
+                } catch (error) {
+                    console.error('Logout error:', error);
+                    // Continue with logout even if API call fails
+                }
+
+                // Clear session
+                isAuthenticated = false;
+
+                document.getElementById('login-screen').classList.remove('hidden');
+                document.getElementById('admin-dashboard').classList.add('hidden');
+                document.getElementById('password-input').value = '';
+                const errorDiv = document.getElementById('login-error');
+                errorDiv.classList.add('hidden');
+            } finally {
+                // Reset flag after logout completes
+                isLoggingOut = false;
+            }
         }
 
         // Load all tabs
